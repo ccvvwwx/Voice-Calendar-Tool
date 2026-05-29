@@ -1,0 +1,605 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import struct
+import sys
+import time
+from array import array
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QAudioSource, QMediaDevices
+from PySide6.QtNetwork import QAbstractSocket, QNetworkRequest
+from PySide6.QtWebSockets import QWebSocket
+
+from voice.env import load_dotenv
+
+
+@dataclass(frozen=True)
+class QwenRealtimeConfig:
+    api_key: str
+    model: str = "qwen3.5-omni-plus-realtime"
+    voice: str = "Tina"
+    wake_phrase: str = "小红小红"
+    sleep_phrase: str = "回答完毕"
+    silence_duration_ms: int = 900
+    vad_threshold: float = 0.5
+
+
+class QwenRealtimeVoiceClient(QObject):
+    status_changed = Signal(str)
+    transcript_delta = Signal(str)
+    transcript_completed = Signal(str)
+    assistant_delta = Signal(str)
+    assistant_completed = Signal(str)
+    wake_state_changed = Signal(bool)
+    tool_call_requested = Signal(str, str, str)
+    error_occurred = Signal(str)
+
+    def __init__(self, root_dir: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.root_dir = root_dir
+        self.websocket = QWebSocket()
+        self.audio_source: QAudioSource | None = None
+        self.audio_io = None
+        self.audio_format: QAudioFormat | None = None
+        self.output_audio_sink: QAudioSink | None = None
+        self.output_audio_io = None
+        self.output_audio_format: QAudioFormat | None = None
+        self.output_audio_buffer = bytearray()
+        self.output_audio_timer = QTimer(self)
+        self.output_audio_timer.setInterval(20)
+        self.output_audio_timer.timeout.connect(self._drain_output_audio_buffer)
+        self.connected = False
+        self.streaming = False
+        self.awake = False
+        self.current_transcript = ""
+        self.current_assistant_text = ""
+        self.handled_tool_call_ids: set[str] = set()
+
+        self.websocket.connected.connect(self._handle_connected)
+        self.websocket.disconnected.connect(self._handle_disconnected)
+        self.websocket.textMessageReceived.connect(self._handle_message)
+        self.websocket.errorOccurred.connect(
+            lambda error: self.error_occurred.emit(self.websocket.errorString() or str(error))
+        )
+
+    def start(self) -> None:
+        if self.connected or self.streaming:
+            self.status_changed.emit("语音会话已经在运行。")
+            return
+
+        config = self._load_config()
+        if config is None:
+            self.error_occurred.emit(
+                "缺少 DASHSCOPE_API_KEY。请在项目 .env 或系统环境变量中配置。"
+            )
+            return
+
+        url = QUrl(
+            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+            f"?model={config.model}"
+        )
+        request = QNetworkRequest(url)
+        request.setRawHeader(b"Authorization", f"Bearer {config.api_key}".encode("utf-8"))
+        request.setRawHeader(b"User-Agent", b"voice-calendar-pet/0.1")
+
+        self.config = config
+        self.status_changed.emit("正在连接 Qwen Realtime...")
+        self.websocket.open(request)
+
+    def stop(self) -> None:
+        self._stop_audio()
+        self._stop_output_audio()
+        if self.websocket.state() != QAbstractSocket.SocketState.UnconnectedState:
+            self.websocket.close()
+        self.connected = False
+        self.streaming = False
+        self.awake = False
+        self.handled_tool_call_ids.clear()
+        self.wake_state_changed.emit(False)
+        self.status_changed.emit("语音会话已停止。")
+
+    def _load_config(self) -> QwenRealtimeConfig | None:
+        load_dotenv(self.root_dir / ".env")
+        load_dotenv(self.root_dir / "qwen-omni-realtime-web-demo" / ".env")
+
+        api_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
+        if not api_key:
+            return None
+
+        model = os.environ.get("QWEN_REALTIME_MODEL", "qwen3.5-omni-plus-realtime").strip()
+        voice = os.environ.get("QWEN_OMNI_VOICE", "Tina").strip()
+        return QwenRealtimeConfig(
+            api_key=api_key,
+            model=model,
+            voice=voice,
+            wake_phrase=os.environ.get("QWEN_WAKE_PHRASE", "小红小红").strip(),
+            sleep_phrase=os.environ.get("QWEN_SLEEP_PHRASE", "回答完毕").strip(),
+        )
+
+    def _handle_connected(self) -> None:
+        self.connected = True
+        self.status_changed.emit("已连接 Qwen，正在初始化语音识别...")
+        self._send_session_update()
+
+    def _handle_disconnected(self) -> None:
+        self._stop_audio()
+        self._stop_output_audio()
+        self.connected = False
+        self.streaming = False
+        self.status_changed.emit("Qwen 语音连接已断开。")
+
+    def _send_session_update(self) -> None:
+        session = {
+            "modalities": ["text", "audio"],
+            "input_audio_format": "pcm",
+            "output_audio_format": "pcm",
+            "voice": self.config.voice,
+            "instructions": (
+                "你是一个中文语音日历助手。用户通过语音管理日历。"
+                f"{self._current_datetime_instruction()}"
+                "用户说出“小红小红”后才开始正式交互；用户说出“回答完毕”表示本轮交互结束。"
+                "当用户想添加、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
+                "当用户想打开、显示、关闭或隐藏日历窗口时，也必须调用 execute_calendar_command 工具。"
+                "不要凭空假设日历数据。拿到工具结果后，用自然、简短、口语化的中文直接回复用户。"
+                "如果用户只是闲聊或问你能做什么，可以直接用中文语音回复。"
+            ),
+            "turn_detection": {
+                "type": "server_vad",
+                "threshold": self.config.vad_threshold,
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": self.config.silence_duration_ms,
+            },
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "execute_calendar_command",
+                    "description": "执行用户的日历管理请求，包括添加、删除、查看日程或提醒，以及打开、关闭、显示、隐藏本地日历窗口。",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {
+                                "type": "string",
+                                "description": "保留日期、时间和事件内容的中文日历命令，例如：添加 明天 9:00 团队晨会、查看 今天、删除 3、打开日历、关闭日历。",
+                            }
+                        },
+                        "required": ["command"],
+                    },
+                }
+            ],
+            "tool_choice": "auto",
+        }
+        self._send_event(
+            {
+                "event_id": f"event_session_update_{int(time.time() * 1000)}",
+                "type": "session.update",
+                "session": session,
+            }
+        )
+
+    def _current_datetime_instruction(self) -> str:
+        try:
+            tz = ZoneInfo("Asia/Shanghai")
+        except ZoneInfoNotFoundError:
+            tz = timezone(timedelta(hours=8))
+
+        now = datetime.now(tz)
+        weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+        weekday = weekdays[now.weekday()]
+        return (
+            f"当前真实日期是 {now.year}年{now.month}月{now.day}日，{weekday}，"
+            "当前时区是 Asia/Shanghai（UTC+08:00）。"
+            "回答日期、今天、明天、本周相关问题时必须以这个日期为准。"
+        )
+
+    def _start_audio(self) -> None:
+        if self.streaming:
+            return
+
+        device = QMediaDevices.defaultAudioInput()
+        if device.isNull():
+            self.error_occurred.emit("没有找到可用麦克风。")
+            return
+
+        audio_format = QAudioFormat()
+        audio_format.setSampleRate(16000)
+        audio_format.setChannelCount(1)
+        audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+
+        if not device.isFormatSupported(audio_format):
+            audio_format = device.preferredFormat()
+            self.status_changed.emit("麦克风不支持原生 16k PCM，将自动转换音频格式。")
+
+        self.audio_source = QAudioSource(device, audio_format, self)
+        self.audio_format = audio_format
+        self.audio_source.setBufferSize(3200)
+        self.audio_io = self.audio_source.start()
+        if self.audio_io is None:
+            self.error_occurred.emit("麦克风启动失败。")
+            return
+
+        self.audio_io.readyRead.connect(self._send_audio_chunk)
+        self.streaming = True
+        self.status_changed.emit(f"待命中。请说“{self.config.wake_phrase}”唤醒我。")
+
+    def _stop_audio(self) -> None:
+        if self.audio_io is not None:
+            try:
+                self.audio_io.readyRead.disconnect(self._send_audio_chunk)
+            except RuntimeError:
+                pass
+            self.audio_io = None
+        if self.audio_source is not None:
+            self.audio_source.stop()
+            self.audio_source.deleteLater()
+            self.audio_source = None
+        self.audio_format = None
+
+    def _send_audio_chunk(self) -> None:
+        if not self.connected or self.audio_io is None or self.audio_format is None:
+            return
+
+        chunk = bytes(self.audio_io.readAll())
+        if not chunk:
+            return
+        pcm = self._to_qwen_pcm(chunk, self.audio_format)
+
+        self._send_event(
+            {
+                "event_id": f"event_audio_{int(time.time() * 1000)}",
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(pcm).decode("ascii"),
+            }
+        )
+
+    def _handle_message(self, raw: str) -> None:
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+
+        event_type = event.get("type", "")
+        if event_type == "session.updated":
+            self.handled_tool_call_ids.clear()
+            self._start_output_audio()
+            self._start_audio()
+        elif event_type == "input_audio_buffer.speech_started":
+            self.current_transcript = ""
+            self.current_assistant_text = ""
+            if self.awake:
+                self.status_changed.emit("检测到你在说话...")
+        elif event_type == "input_audio_buffer.speech_stopped":
+            if self.awake:
+                self.status_changed.emit("正在识别语音...")
+        elif event_type == "conversation.item.input_audio_transcription.delta":
+            text = (event.get("text") or "") + (event.get("stash") or "")
+            if text:
+                self.current_transcript = text
+                state_changed = self._update_wake_state_from_text(text)
+                if self.awake and not state_changed:
+                    self.transcript_delta.emit(text)
+        elif event_type == "conversation.item.input_audio_transcription.completed":
+            transcript = event.get("transcript") or self.current_transcript
+            transcript = transcript.strip()
+            if transcript:
+                state_changed = self._update_wake_state_from_text(transcript)
+                if self.awake and not self._contains_sleep_phrase(transcript):
+                    self.transcript_completed.emit(transcript)
+                elif not state_changed:
+                    self.status_changed.emit(f"待命中。请说“{self.config.wake_phrase}”唤醒我。")
+        elif event_type == "response.text.delta":
+            delta = event.get("delta") or ""
+            if delta and self.awake:
+                self.current_assistant_text += delta
+                self.assistant_delta.emit(self.current_assistant_text)
+        elif event_type == "response.audio_transcript.delta":
+            delta = event.get("delta") or ""
+            if delta and self.awake:
+                self.current_assistant_text += delta
+                self.assistant_delta.emit(self.current_assistant_text)
+        elif event_type == "response.audio.delta":
+            audio = event.get("delta") or event.get("audio") or ""
+            if audio and self.awake:
+                self._play_output_audio(base64.b64decode(audio))
+        elif event_type == "response.function_call_arguments.done":
+            if self.awake:
+                self._handle_function_call(event)
+        elif event_type == "response.output_item.done":
+            if self.awake:
+                self._handle_output_item(event)
+        elif event_type == "response.done":
+            if self.awake and self.current_assistant_text:
+                self.assistant_completed.emit(self.current_assistant_text)
+        elif event_type in {"error", "response.failed"}:
+            self.error_occurred.emit(event.get("message") or json.dumps(event, ensure_ascii=False))
+
+    def submit_tool_result(self, call_id: str, output: str) -> None:
+        self._send_event(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                },
+            }
+        )
+        self._send_event(
+            {
+                "type": "response.create",
+                "response": {
+                    "modalities": ["text", "audio"],
+                    "instructions": (
+                        "请根据日历工具返回结果，用自然、简短的中文语音回复用户。"
+                        "不要重复技术细节，不要说你调用了工具。"
+                    ),
+                },
+            }
+        )
+
+    def _send_event(self, event: dict) -> None:
+        if self.websocket.state() == QAbstractSocket.SocketState.ConnectedState:
+            self.websocket.sendTextMessage(json.dumps(event, ensure_ascii=False))
+
+    def _update_wake_state_from_text(self, text: str) -> bool:
+        normalized = self._normalize_trigger_text(text)
+        if self._contains_sleep_phrase(normalized):
+            if self.awake:
+                self.awake = False
+                self.current_assistant_text = ""
+                self._stop_output_audio()
+                self._start_output_audio()
+                self.wake_state_changed.emit(False)
+                self.status_changed.emit(f"已进入待命。请说“{self.config.wake_phrase}”再次唤醒。")
+                return True
+            return False
+
+        if self._contains_wake_phrase(normalized):
+            if not self.awake:
+                self.awake = True
+                self.current_assistant_text = ""
+                self.wake_state_changed.emit(True)
+                self.status_changed.emit("我在，请说。")
+                return True
+        return False
+
+    def _contains_wake_phrase(self, text: str) -> bool:
+        return self._normalize_trigger_text(self.config.wake_phrase) in text
+
+    def _contains_sleep_phrase(self, text: str) -> bool:
+        return self._normalize_trigger_text(self.config.sleep_phrase) in text
+
+    def _normalize_trigger_text(self, text: str) -> str:
+        return "".join(char for char in text if char.isalnum())
+
+    def _handle_function_call(self, event: dict) -> None:
+        name = str(event.get("name") or "")
+        call_id = str(event.get("call_id") or event.get("item_id") or "")
+        arguments = event.get("arguments") or "{}"
+        if name:
+            self._emit_tool_call(name, call_id, str(arguments))
+
+    def _handle_output_item(self, event: dict) -> None:
+        item = event.get("item") or {}
+        if item.get("type") not in {"function_call", "tool_call"}:
+            return
+        name = str(item.get("name") or "")
+        call_id = str(item.get("call_id") or item.get("id") or "")
+        arguments = item.get("arguments") or "{}"
+        if name:
+            self._emit_tool_call(name, call_id, str(arguments))
+
+    def _emit_tool_call(self, name: str, call_id: str, arguments: str) -> None:
+        dedupe_key = call_id or f"{name}:{arguments}"
+        if dedupe_key in self.handled_tool_call_ids:
+            return
+        self.handled_tool_call_ids.add(dedupe_key)
+        self.tool_call_requested.emit(name, call_id, arguments)
+
+    def _start_output_audio(self) -> None:
+        if self.output_audio_sink is not None:
+            return
+
+        device = QMediaDevices.defaultAudioOutput()
+        if device.isNull():
+            self.error_occurred.emit("没有找到可用音频输出设备。")
+            return
+
+        preferred = device.preferredFormat()
+        audio_format = QAudioFormat()
+        audio_format.setSampleRate(preferred.sampleRate() or 48000)
+        audio_format.setChannelCount(preferred.channelCount() or 2)
+        audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+
+        if not device.isFormatSupported(audio_format):
+            audio_format.setChannelCount(1)
+        if not device.isFormatSupported(audio_format):
+            audio_format.setSampleRate(48000)
+            audio_format.setChannelCount(2)
+        if not device.isFormatSupported(audio_format):
+            audio_format = preferred
+
+        self.status_changed.emit(
+            f"音频输出格式：{audio_format.sampleRate()}Hz/{audio_format.channelCount()}声道/{audio_format.sampleFormat().name}。"
+        )
+
+        self.output_audio_sink = QAudioSink(device, audio_format, self)
+        self.output_audio_sink.setBufferSize(self._bytes_per_second(audio_format))
+        self.output_audio_format = audio_format
+        self.output_audio_io = self.output_audio_sink.start()
+
+    def _stop_output_audio(self) -> None:
+        if self.output_audio_sink is not None:
+            self.output_audio_sink.stop()
+            self.output_audio_sink.deleteLater()
+            self.output_audio_sink = None
+        self.output_audio_io = None
+        self.output_audio_format = None
+        self.output_audio_buffer.clear()
+        self.output_audio_timer.stop()
+
+    def _play_output_audio(self, audio: bytes) -> None:
+        if self.output_audio_io is None:
+            self._start_output_audio()
+        if self.output_audio_io is not None:
+            self.output_audio_buffer.extend(self._to_output_device_audio(audio))
+            if not self.output_audio_timer.isActive():
+                self.output_audio_timer.start()
+
+    def _drain_output_audio_buffer(self) -> None:
+        if (
+            self.output_audio_io is None
+            or self.output_audio_sink is None
+            or not self.output_audio_buffer
+        ):
+            if not self.output_audio_buffer:
+                self.output_audio_timer.stop()
+            return
+
+        bytes_free = self.output_audio_sink.bytesFree()
+        if bytes_free <= 0:
+            return
+
+        chunk_size = min(bytes_free, len(self.output_audio_buffer))
+        written = self.output_audio_io.write(bytes(self.output_audio_buffer[:chunk_size]))
+        if written > 0:
+            del self.output_audio_buffer[:written]
+
+        if not self.output_audio_buffer:
+            self.output_audio_timer.stop()
+
+    def _to_qwen_pcm(self, chunk: bytes, audio_format: QAudioFormat) -> bytes:
+        if (
+            audio_format.sampleRate() == 16000
+            and audio_format.channelCount() == 1
+            and audio_format.sampleFormat() == QAudioFormat.SampleFormat.Int16
+        ):
+            return chunk
+
+        samples = self._decode_samples(chunk, audio_format)
+        samples = self._resample_linear(samples, audio_format.sampleRate(), 16000)
+        return self._float_samples_to_pcm16(samples)
+
+    def _to_output_device_audio(self, chunk: bytes) -> bytes:
+        if self.output_audio_format is None:
+            return chunk
+
+        if (
+            self.output_audio_format.sampleRate() == 24000
+            and self.output_audio_format.channelCount() == 1
+            and self.output_audio_format.sampleFormat() == QAudioFormat.SampleFormat.Int16
+        ):
+            return chunk
+
+        qwen_format = QAudioFormat()
+        qwen_format.setSampleRate(24000)
+        qwen_format.setChannelCount(1)
+        qwen_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        samples = self._decode_samples(chunk, qwen_format)
+        samples = self._resample_linear(samples, 24000, self.output_audio_format.sampleRate())
+        return self._encode_samples(samples, self.output_audio_format)
+
+    def _decode_samples(self, chunk: bytes, audio_format: QAudioFormat) -> list[float]:
+        sample_format = audio_format.sampleFormat()
+        channels = max(1, audio_format.channelCount())
+
+        if sample_format == QAudioFormat.SampleFormat.UInt8:
+            raw = [(value - 128) / 128 for value in chunk]
+        elif sample_format == QAudioFormat.SampleFormat.Int16:
+            values = array("h")
+            values.frombytes(chunk[: len(chunk) - (len(chunk) % 2)])
+            if sys.byteorder != "little":
+                values.byteswap()
+            raw = [max(-1.0, min(1.0, value / 32768)) for value in values]
+        elif sample_format == QAudioFormat.SampleFormat.Int32:
+            values = array("i")
+            values.frombytes(chunk[: len(chunk) - (len(chunk) % 4)])
+            if sys.byteorder != "little":
+                values.byteswap()
+            raw = [max(-1.0, min(1.0, value / 2147483648)) for value in values]
+        elif sample_format == QAudioFormat.SampleFormat.Float:
+            values = array("f")
+            values.frombytes(chunk[: len(chunk) - (len(chunk) % 4)])
+            if sys.byteorder != "little":
+                values.byteswap()
+            raw = [max(-1.0, min(1.0, value)) for value in values]
+        else:
+            return []
+
+        if channels == 1:
+            return raw
+
+        frames = len(raw) // channels
+        mono: list[float] = []
+        for index in range(frames):
+            start = index * channels
+            mono.append(sum(raw[start : start + channels]) / channels)
+        return mono
+
+    def _resample_linear(
+        self,
+        samples: list[float],
+        source_rate: int,
+        target_rate: int,
+    ) -> list[float]:
+        if not samples or source_rate <= 0 or source_rate == target_rate:
+            return samples
+
+        ratio = source_rate / target_rate
+        output_length = int(len(samples) / ratio)
+        output: list[float] = []
+        for index in range(output_length):
+            position = index * ratio
+            base = int(position)
+            fraction = position - base
+            next_index = min(base + 1, len(samples) - 1)
+            output.append(samples[base] + (samples[next_index] - samples[base]) * fraction)
+        return output
+
+    def _float_samples_to_pcm16(self, samples: list[float]) -> bytes:
+        return b"".join(
+            struct.pack(
+                "<h",
+                int(max(-1.0, min(1.0, sample)) * (32768 if sample < 0 else 32767)),
+            )
+            for sample in samples
+        )
+
+    def _encode_samples(self, samples: list[float], audio_format: QAudioFormat) -> bytes:
+        channels = max(1, audio_format.channelCount())
+        sample_format = audio_format.sampleFormat()
+        interleaved: list[float] = []
+        for sample in samples:
+            bounded = max(-1.0, min(1.0, sample))
+            interleaved.extend([bounded] * channels)
+
+        if sample_format == QAudioFormat.SampleFormat.UInt8:
+            return bytes(int((sample + 1.0) * 127.5) for sample in interleaved)
+        if sample_format == QAudioFormat.SampleFormat.Int16:
+            return b"".join(
+                struct.pack("<h", int(sample * (32768 if sample < 0 else 32767)))
+                for sample in interleaved
+            )
+        if sample_format == QAudioFormat.SampleFormat.Int32:
+            return b"".join(
+                struct.pack("<i", int(sample * (2147483648 if sample < 0 else 2147483647)))
+                for sample in interleaved
+            )
+        if sample_format == QAudioFormat.SampleFormat.Float:
+            return b"".join(struct.pack("<f", sample) for sample in interleaved)
+        return self._float_samples_to_pcm16(samples)
+
+    def _bytes_per_second(self, audio_format: QAudioFormat) -> int:
+        bytes_per_sample = {
+            QAudioFormat.SampleFormat.UInt8: 1,
+            QAudioFormat.SampleFormat.Int16: 2,
+            QAudioFormat.SampleFormat.Int32: 4,
+            QAudioFormat.SampleFormat.Float: 4,
+        }.get(audio_format.sampleFormat(), 2)
+        return audio_format.sampleRate() * max(1, audio_format.channelCount()) * bytes_per_sample
