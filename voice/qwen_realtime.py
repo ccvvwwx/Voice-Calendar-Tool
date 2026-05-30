@@ -203,6 +203,8 @@ class QwenRealtimeVoiceClient(QObject):
                 "调用工具时优先使用结构化字段，不要只塞一整句 command。"
                 "创建或修改日程时，title 必须是简短标题，通常不超过 15 个中文字符；"
                 "notes 保留用户提到的详细背景、人物、地点、材料和补充要求。"
+                "用户一次要求添加多个日程或多个会议时，必须一次性调用 create，并把每个日程放进 events 数组；"
+                "events 里的每一项都要有独立的 title、start_at，能确定结束时间时填写 end_at。"
                 "start_at 和 end_at 必须使用 YYYY-MM-DD HH:MM，保留分钟精度；"
                 "如果用户说三点半、九点零五、一刻等，也要换算到分钟。"
                 "删除、修改或查询具体日程时，如果用户没有说编号，要在 target 中写入 date、time_hint 和 query，"
@@ -260,6 +262,40 @@ class QwenRealtimeVoiceClient(QObject):
                             "delete_all_matches": {
                                 "type": "boolean",
                                 "description": "仅删除使用。用户说删除多个、全部、所有、这些匹配日程时设为 true，一次删除所有匹配项。",
+                            },
+                            "events": {
+                                "type": "array",
+                                "description": "仅创建使用。用户一次要求添加多个日程时填写，每一项都是一个独立日程对象。",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": {
+                                            "type": "string",
+                                            "description": "简短日程标题，不超过 15 个中文字符。",
+                                        },
+                                        "notes": {
+                                            "type": "string",
+                                            "description": "这个日程的详细备注。",
+                                        },
+                                        "start_at": {
+                                            "type": "string",
+                                            "description": "开始时间，格式 YYYY-MM-DD HH:MM。",
+                                        },
+                                        "end_at": {
+                                            "type": "string",
+                                            "description": "结束时间，格式 YYYY-MM-DD HH:MM。",
+                                        },
+                                        "duration_minutes": {
+                                            "type": "integer",
+                                            "description": "用户只说持续时长时填写分钟数。",
+                                        },
+                                        "reminder_minutes": {
+                                            "type": "integer",
+                                            "description": "提前提醒分钟数。",
+                                        },
+                                    },
+                                    "required": ["title", "start_at"],
+                                },
                             },
                             "title": {
                                 "type": "string",
