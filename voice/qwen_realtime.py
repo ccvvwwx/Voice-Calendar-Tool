@@ -145,7 +145,7 @@ class QwenRealtimeVoiceClient(QObject):
                 "你是一个中文语音日历助手。用户通过语音管理日历。"
                 f"{self._current_datetime_instruction()}"
                 "用户说出“小红小红”后才开始正式交互；用户说出“回答完毕”表示本轮交互结束。"
-                "当用户想添加、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
+                "当用户想添加、修改、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
                 "当用户想打开、显示、关闭或隐藏日历窗口时，也必须调用 execute_calendar_command 工具。"
                 "不要凭空假设日历数据。拿到工具结果后，用自然、简短、口语化的中文直接回复用户。"
                 "如果用户只是闲聊或问你能做什么，可以直接用中文语音回复。"
@@ -160,13 +160,13 @@ class QwenRealtimeVoiceClient(QObject):
                 {
                     "type": "function",
                     "name": "execute_calendar_command",
-                    "description": "执行用户的日历管理请求，包括添加、删除、查看日程或提醒，以及打开、关闭、显示、隐藏本地日历窗口。",
+                    "description": "执行用户的日历管理请求，包括添加、修改、删除、查看日程或提醒，以及打开、关闭、显示、隐藏本地日历窗口。",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "command": {
                                 "type": "string",
-                                "description": "保留日期、时间和事件内容的中文日历命令，例如：添加 明天 9:00 团队晨会、查看 今天、删除 3、打开日历、关闭日历。",
+                                "description": "保留日期、时间和事件内容的中文日历命令，例如：添加 明天 9:00 到 10:00 团队晨会、修改 3 明天 10:00 到 11:00 项目会、查看 今天、删除 3、打开日历、关闭日历。",
                             }
                         },
                         "required": ["command"],

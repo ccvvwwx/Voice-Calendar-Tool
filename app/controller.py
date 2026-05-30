@@ -150,6 +150,10 @@ class AppController(QObject):
             return
 
         result = self.voice_agent.handle_text(command)
+        if result.action in {"create", "update", "delete"}:
+            self.calendar_dialog.highlight_change(result.event_id, result.event_date, result.action)
+            if self.calendar_dialog.isVisible():
+                self.calendar_dialog.raise_()
         self.qwen_voice_client.submit_tool_result(call_id, result.message)
 
     def _handle_calendar_window_command(self, command: str) -> str | None:
