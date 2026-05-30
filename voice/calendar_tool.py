@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -22,7 +23,101 @@ class CalendarToolResult:
     close_detail: bool = False
 
 
+@dataclass(frozen=True)
+class EventQuery:
+    normalized: str
+    specific_tokens: tuple[str, ...]
+    wants_meeting: bool
+    wants_schedule: bool
+
+
 class CalendarToolService:
+    QUERY_FILLER_PHRASES = (
+        "帮我看看",
+        "帮我查查",
+        "帮我查",
+        "看一下",
+        "查一下",
+        "有没有",
+        "有什么",
+        "有哪些",
+        "什么",
+        "多少",
+        "一下",
+        "多个",
+        "全部",
+        "所有",
+        "这些",
+        "它们",
+        "删除",
+        "删掉",
+        "取消",
+        "移除",
+        "是的",
+        "确认",
+        "继续",
+        "帮我",
+        "请问",
+        "看看",
+        "查查",
+        "查看",
+        "查询",
+        "告诉我",
+        "我有",
+        "我的",
+        "还有",
+        "吗",
+        "呢",
+        "啊",
+        "呀",
+        "的",
+        "和",
+    )
+    SCHEDULE_QUERY_WORDS = (
+        "日程安排",
+        "会议安排",
+        "安排",
+        "日程",
+        "计划",
+        "事项",
+        "事件",
+        "提醒",
+    )
+    MEETING_QUERY_WORDS = (
+        "会议",
+        "开会",
+        "晨会",
+        "早会",
+        "例会",
+        "周会",
+        "站会",
+        "评审",
+        "复盘",
+        "同步",
+        "沟通",
+        "讨论",
+        "汇报",
+        "面试",
+    )
+    MEETING_EVENT_WORDS = (
+        "会议",
+        "开会",
+        "晨会",
+        "早会",
+        "例会",
+        "周会",
+        "站会",
+        "评审",
+        "复盘",
+        "同步",
+        "沟通",
+        "讨论",
+        "汇报",
+        "面试",
+        "会面",
+    )
+    QUERY_SEPARATOR_RE = re.compile(r"[\s,，。！？?；;：:、/|]+")
+
     def __init__(self, event_service: EventService, fallback_agent: VoiceAgent) -> None:
         self.event_service = event_service
         self.fallback_agent = fallback_agent
@@ -145,20 +240,48 @@ class CalendarToolService:
         )
 
     def _delete(self, payload: dict[str, Any]) -> CalendarToolResult:
+        explicit_events = self._events_by_ids(self._payload_event_ids(payload))
+        if explicit_events:
+            return self._delete_events(explicit_events)
+
         candidates = self._resolve_target(payload)
+        if len(candidates) > 1 and self._allows_bulk_delete(payload):
+            return self._delete_events(candidates)
+
         if len(candidates) != 1:
             return self._candidate_result("删除", candidates, payload)
 
-        event = candidates[0]
-        event_date = event.start_at.date()
-        self.event_service.delete_event(event.id)
+        return self._delete_events(candidates)
+
+    def _delete_events(self, events: list[CalendarEvent]) -> CalendarToolResult:
+        if not events:
+            return CalendarToolResult(False, "没有找到要删除的日程。", action="delete")
+
+        ordered_events = sorted(events, key=lambda event: event.start_at)
+        deleted_ids = self.event_service.delete_events([event.id for event in ordered_events])
+        deleted_id_set = set(deleted_ids)
+        deleted_events = [event for event in ordered_events if event.id in deleted_id_set]
+        if not deleted_events:
+            return CalendarToolResult(False, "没有找到要删除的日程。", action="delete")
+
+        first_event = deleted_events[0]
+        if len(deleted_events) == 1:
+            message = f"已删除：#{first_event.id} {first_event.title}。"
+        else:
+            lines = [f"已删除 {len(deleted_events)} 个日程："]
+            for event in deleted_events[:8]:
+                lines.append(f"#{event.id} {self._format_time_span(event)} {event.title}")
+            if len(deleted_events) > 8:
+                lines.append(f"还有 {len(deleted_events) - 8} 个也已删除。")
+            message = "\n".join(lines)
+
         return CalendarToolResult(
             True,
-            f"已删除：#{event.id} {event.title}。",
+            message,
             action="delete",
-            event_id=event.id,
-            event_date=event_date,
-            open_date=event_date,
+            event_id=first_event.id,
+            event_date=first_event.start_at.date(),
+            open_date=first_event.start_at.date(),
         )
 
     def _query(self, payload: dict[str, Any]) -> CalendarToolResult:
@@ -244,6 +367,34 @@ class CalendarToolService:
             return [candidates[0]]
         return candidates
 
+    def _payload_event_ids(self, payload: dict[str, Any]) -> list[int]:
+        target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+        target = target if isinstance(target, dict) else {}
+        raw_values = (
+            payload.get("event_ids"),
+            target.get("event_ids"),
+            payload.get("event_id"),
+            target.get("event_id"),
+        )
+        event_ids: list[int] = []
+        for raw_value in raw_values:
+            if isinstance(raw_value, list):
+                event_ids.extend(
+                    event_id
+                    for value in raw_value
+                    if (event_id := self._int_or_none(value)) is not None
+                )
+            elif (event_id := self._int_or_none(raw_value)) is not None:
+                event_ids.append(event_id)
+        return list(dict.fromkeys(event_ids))
+
+    def _events_by_ids(self, event_ids: list[int]) -> list[CalendarEvent]:
+        return [
+            event
+            for event_id in event_ids
+            if (event := self.event_service.get_event(event_id)) is not None
+        ]
+
     def _find_events(self, payload: dict[str, Any]) -> list[CalendarEvent]:
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
         target = target if isinstance(target, dict) else {}
@@ -297,6 +448,7 @@ class CalendarToolService:
             str(value or "").strip()
             for value in (
                 payload.get("query"),
+                payload.get("command") if str(payload.get("action") or "").lower() in {"delete", "select", "detail"} else "",
                 payload.get("title") if str(payload.get("action") or "").lower() != "update" else "",
                 target.get("query"),
                 target.get("title"),
@@ -343,6 +495,34 @@ class CalendarToolService:
         target = target if isinstance(target, dict) else {}
         recent_hint = str(payload.get("recent") or target.get("recent") or "").strip().lower()
         return recent_hint in {"true", "1", "yes", "last", "latest", "刚刚", "最近"}
+
+    def _allows_bulk_delete(self, payload: dict[str, Any]) -> bool:
+        target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+        target = target if isinstance(target, dict) else {}
+        explicit = (
+            payload.get("delete_all_matches"),
+            payload.get("all_matches"),
+            payload.get("all"),
+            target.get("delete_all_matches"),
+            target.get("all_matches"),
+            target.get("all"),
+        )
+        if any(self._truthy(value) for value in explicit):
+            return True
+
+        text = "".join(
+            str(value or "")
+            for value in (
+                payload.get("command"),
+                payload.get("query"),
+                target.get("query"),
+                target.get("description"),
+            )
+        )
+        compact = self._compact_text(text)
+        if self._context_candidate_ids(payload) and compact in {"是", "是的", "确认", "继续", "可以", "对"}:
+            return True
+        return any(word in compact for word in ("全部", "所有", "多个", "这些", "它们", "都删", "都删除", "一起删"))
 
     def _context(self, payload: dict[str, Any]) -> dict[str, Any]:
         context = payload.get("context")
@@ -468,21 +648,103 @@ class CalendarToolService:
         return parsed
 
     def _filter_by_query(self, events: list[CalendarEvent], query: str) -> list[CalendarEvent]:
-        tokens = [
-            token.strip().lower()
-            for token in query.replace("，", " ").replace(",", " ").split()
-            if token.strip()
-        ]
-        if not tokens and query.strip():
-            tokens = [query.strip().lower()]
+        event_query = self._build_event_query(query)
+        if not event_query.normalized:
+            return events
 
+        if not event_query.specific_tokens:
+            if event_query.wants_meeting:
+                return self._meeting_events(events)
+            if event_query.wants_schedule:
+                return events
+            return events
+
+        ranked = self._rank_query_matches(events, event_query)
+        if ranked:
+            return ranked
+
+        if event_query.wants_meeting:
+            return self._meeting_events(events)
+        if event_query.wants_schedule:
+            return events
+        return []
+
+    def _build_event_query(self, query: str) -> EventQuery:
+        normalized = self._normalize_query(query)
+        compact = normalized.replace(" ", "")
+        wants_meeting = self._wants_meeting_query(compact)
+        wants_schedule = any(word in compact for word in self.SCHEDULE_QUERY_WORDS)
+
+        removable_phrases = (
+            *self.QUERY_FILLER_PHRASES,
+            *self.SCHEDULE_QUERY_WORDS,
+            *self.MEETING_QUERY_WORDS,
+            *(("会",) if wants_meeting else ()),
+        )
+        specific_tokens: list[str] = []
+        for part in [*normalized.split(), compact]:
+            token = part
+            for phrase in removable_phrases:
+                token = token.replace(phrase, "")
+            if token:
+                specific_tokens.append(token)
+
+        return EventQuery(
+            normalized=normalized,
+            specific_tokens=tuple(dict.fromkeys(specific_tokens)),
+            wants_meeting=wants_meeting,
+            wants_schedule=wants_schedule,
+        )
+
+    def _wants_meeting_query(self, compact_query: str) -> bool:
+        return (
+            any(word in compact_query for word in self.MEETING_QUERY_WORDS)
+            or compact_query.endswith("会")
+            or "的会" in compact_query
+            or "个会" in compact_query
+        )
+
+    def _normalize_query(self, query: str) -> str:
+        normalized = self.QUERY_SEPARATOR_RE.sub(" ", query.strip().lower())
+        return " ".join(normalized.split())
+
+    def _rank_query_matches(
+        self,
+        events: list[CalendarEvent],
+        event_query: EventQuery,
+    ) -> list[CalendarEvent]:
         ranked: list[tuple[int, CalendarEvent]] = []
+        meeting_ranked: list[tuple[int, CalendarEvent]] = []
         for event in events:
-            haystack = f"{event.title} {event.notes}".lower()
-            score = sum(1 for token in tokens if token in haystack)
-            if score:
-                ranked.append((score, event))
-        return [event for _score, event in sorted(ranked, key=lambda item: (-item[0], item[1].start_at))]
+            haystack = self._event_search_text(event)
+            score = sum(1 for token in event_query.specific_tokens if token in haystack)
+            if not score:
+                continue
+            ranked.append((score, event))
+            if event_query.wants_meeting and self._is_meeting_event(event):
+                meeting_ranked.append((score + 1, event))
+
+        matches = meeting_ranked if meeting_ranked else ranked
+        return [
+            event
+            for _score, event in sorted(matches, key=lambda item: (-item[0], item[1].start_at))
+        ]
+
+    def _meeting_events(self, events: list[CalendarEvent]) -> list[CalendarEvent]:
+        return [event for event in events if self._is_meeting_event(event)]
+
+    def _is_meeting_event(self, event: CalendarEvent) -> bool:
+        title = self._compact_text(event.title)
+        haystack = self._event_search_text(event)
+        if any(word in haystack for word in self.MEETING_EVENT_WORDS):
+            return True
+        return title.endswith("会")
+
+    def _event_search_text(self, event: CalendarEvent) -> str:
+        return self._compact_text(f"{event.title} {event.notes}")
+
+    def _compact_text(self, text: str) -> str:
+        return self.QUERY_SEPARATOR_RE.sub("", text.strip().lower())
 
     def _rank_by_time(self, events: list[CalendarEvent], time_hint: time) -> list[CalendarEvent]:
         hint_minutes = time_hint.hour * 60 + time_hint.minute
@@ -550,6 +812,14 @@ class CalendarToolService:
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    def _truthy(self, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value != 0
+        text = str(value or "").strip().lower()
+        return text in {"true", "1", "yes", "y", "确认", "是", "是的", "全部", "所有"}
 
     def _format_time_span(self, event: CalendarEvent, include_date: bool = True) -> str:
         end_at = event.end_at or event.start_at + timedelta(hours=1)

@@ -3,10 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
 from PySide6.QtWidgets import QLabel, QMenu, QVBoxLayout, QWidget
 
 from app.animated_pet_canvas import AnimatedPetCanvas
+from app.theme import AppTheme, THEMES, get_theme
 
 
 class PetWindow(QWidget):
@@ -22,13 +23,18 @@ class PetWindow(QWidget):
     voice_start_requested = Signal()
     voice_stop_requested = Signal()
     speaker_enroll_requested = Signal()
+    speaker_mode_changed = Signal(bool)
+    theme_changed = Signal(str)
 
-    def __init__(self, image_path: Path) -> None:
+    def __init__(self, root_dir: Path, theme: AppTheme | None = None) -> None:
         super().__init__()
-        self.image_path = image_path
+        self.root_dir = root_dir
+        self._theme = theme or get_theme(None)
+        self.image_path = self._theme.image_file(root_dir)
         self._drag_position: QPoint | None = None
         self._status = "idle"
         self._scale = 1.0
+        self._speaker_mode_enabled = False
 
         self.setWindowTitle("语音日历助手")
         self.setWindowFlags(
@@ -43,25 +49,13 @@ class PetWindow(QWidget):
         self.bubble = QLabel(self)
         self.bubble.setWordWrap(True)
         self.bubble.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.bubble.setStyleSheet(
-            """
-            QLabel {
-                color: #4f3340;
-                background: rgba(255, 245, 250, 235);
-                border: 1px solid rgba(235, 128, 168, 210);
-                border-radius: 10px;
-                padding: 8px 10px;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            """
-        )
         self.bubble.hide()
 
         self._base_pixmap = self._load_pixmap()
         self.setWindowIcon(QIcon(self._base_pixmap))
 
         self.pet_canvas = AnimatedPetCanvas(self)
+        self.pet_canvas.set_theme(self._theme)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -74,6 +68,7 @@ class PetWindow(QWidget):
         self.hide_bubble_timer.timeout.connect(self.bubble.hide)
 
         self._apply_scale()
+        self._apply_theme_style()
         self.move(1200, 580)
 
     def set_status(self, status: str) -> None:
@@ -91,7 +86,29 @@ class PetWindow(QWidget):
     def show_message(self, message: str, duration_ms: int = 5000) -> None:
         self.bubble.setText(message)
         self.bubble.show()
+        if duration_ms <= 0:
+            self.hide_bubble_timer.stop()
+            return
         self.hide_bubble_timer.start(duration_ms)
+
+    def hide_message(self, delay_ms: int = 0) -> None:
+        if delay_ms <= 0:
+            self.hide_bubble_timer.stop()
+            self.bubble.hide()
+            return
+        self.hide_bubble_timer.start(delay_ms)
+
+    def set_speaker_mode_enabled(self, enabled: bool) -> None:
+        self._speaker_mode_enabled = enabled
+
+    def set_theme(self, theme: AppTheme) -> None:
+        self._theme = theme
+        self.image_path = theme.image_file(self.root_dir)
+        self._base_pixmap = self._load_pixmap()
+        self.setWindowIcon(QIcon(self._base_pixmap))
+        self.pet_canvas.set_theme(theme)
+        self._apply_theme_style()
+        self._apply_scale()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -122,6 +139,20 @@ class PetWindow(QWidget):
         voice_start_action = QAction("开始语音", self)
         voice_stop_action = QAction("停止语音", self)
         speaker_enroll_action = QAction("录入声纹", self)
+        speaker_mode_action = QAction("声纹模式（仅本人）", self)
+        speaker_mode_action.setCheckable(True)
+        speaker_mode_action.setChecked(self._speaker_mode_enabled)
+        theme_menu = QMenu("形象替换", self)
+        theme_group = QActionGroup(menu)
+        theme_group.setExclusive(True)
+        for theme_id, theme in THEMES.items():
+            theme_action = QAction(theme.label, theme_group)
+            theme_action.setCheckable(True)
+            theme_action.setChecked(theme_id == self._theme.id)
+            theme_action.triggered.connect(
+                lambda _checked=False, selected=theme_id: self.theme_changed.emit(selected)
+            )
+            theme_menu.addAction(theme_action)
         calendar_action = QAction("查看日历", self)
         today_action = QAction("查看今天", self)
         upcoming_action = QAction("查看本周", self)
@@ -131,6 +162,7 @@ class PetWindow(QWidget):
         voice_start_action.triggered.connect(self.voice_start_requested.emit)
         voice_stop_action.triggered.connect(self.voice_stop_requested.emit)
         speaker_enroll_action.triggered.connect(self.speaker_enroll_requested.emit)
+        speaker_mode_action.toggled.connect(self.speaker_mode_changed.emit)
         calendar_action.triggered.connect(self.calendar_requested.emit)
         today_action.triggered.connect(self.today_requested.emit)
         upcoming_action.triggered.connect(self.upcoming_requested.emit)
@@ -140,6 +172,8 @@ class PetWindow(QWidget):
         menu.addAction(voice_start_action)
         menu.addAction(voice_stop_action)
         menu.addAction(speaker_enroll_action)
+        menu.addAction(speaker_mode_action)
+        menu.addMenu(theme_menu)
         menu.addSeparator()
         menu.addAction(calendar_action)
         menu.addAction(today_action)
@@ -169,6 +203,21 @@ class PetWindow(QWidget):
         self.pet_canvas.set_pixmap(pixmap)
         self.bubble.setMaximumWidth(max(180, target_width))
         self.adjustSize()
+
+    def _apply_theme_style(self) -> None:
+        self.bubble.setStyleSheet(
+            f"""
+            QLabel {{
+                color: {self._theme.text};
+                background: rgba(255, 255, 255, 235);
+                border: 1px solid {self._theme.border_strong};
+                border-radius: 10px;
+                padding: 8px 10px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            """
+        )
 
     def _load_pixmap(self) -> QPixmap:
         if self.image_path.exists():

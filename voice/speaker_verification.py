@@ -28,6 +28,17 @@ class SpeakerVerificationService:
         self.profile_path.parent.mkdir(parents=True, exist_ok=True)
 
     def has_profile(self) -> bool:
+        return self.is_enabled()
+
+    def has_enrolled_profile(self) -> bool:
+        profile = self._load_profile()
+        return bool(
+            profile
+            and profile.get("engine") == self.ENGINE
+            and profile.get("embedding")
+        )
+
+    def is_enabled(self) -> bool:
         profile = self._load_profile()
         return bool(
             profile
@@ -35,6 +46,20 @@ class SpeakerVerificationService:
             and profile.get("engine") == self.ENGINE
             and profile.get("embedding")
         )
+
+    def set_enabled(self, enabled: bool) -> None:
+        profile = self._load_profile()
+        if not profile or not profile.get("embedding"):
+            if enabled:
+                raise ValueError("请先录入声纹，再启用声纹模式。")
+            return
+        if profile.get("engine") != self.ENGINE:
+            if enabled:
+                raise ValueError("当前声纹档案来自旧算法，请重新录入声纹。")
+            return
+
+        profile["enabled"] = enabled
+        self._write_profile(profile)
 
     def enroll_from_pcm_segments(self, segments: list[bytes]) -> SpeakerVerificationResult:
         clean_segments = [segment for segment in segments if len(segment) >= self.SAMPLE_RATE]
@@ -56,34 +81,67 @@ class SpeakerVerificationService:
             "embedding": embedding,
             "engine": self.ENGINE,
         }
-        self.profile_path.write_text(
-            json.dumps(profile, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._write_profile(profile)
         return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "声纹录入完成。")
 
-    def verify_wake_audio(self, pcm: bytes) -> SpeakerVerificationResult:
-        profile = self._load_profile()
-        if not profile or not profile.get("enabled") or not profile.get("embedding"):
-            return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "尚未录入声纹，已允许唤醒。")
+    def verify_wake_audio(
+        self,
+        pcm: bytes,
+        threshold: float | None = None,
+    ) -> SpeakerVerificationResult:
+        return self._verify_audio(
+            pcm,
+            threshold=threshold,
+            accepted_message="声纹验证通过。",
+            rejected_message="声纹未通过，无法唤醒。",
+            too_short_message="唤醒语音太短，声纹无法确认。",
+        )
 
-        threshold = float(profile.get("threshold") or self.DEFAULT_THRESHOLD)
+    def verify_speaker_audio(
+        self,
+        pcm: bytes,
+        threshold: float | None = None,
+    ) -> SpeakerVerificationResult:
+        return self._verify_audio(
+            pcm,
+            threshold=threshold,
+            accepted_message="说话人验证通过。",
+            rejected_message="当前声音不是已录入说话人。",
+            too_short_message="音频太短，无法确认说话人。",
+        )
+
+    def _verify_audio(
+        self,
+        pcm: bytes,
+        accepted_message: str,
+        rejected_message: str,
+        too_short_message: str,
+        threshold: float | None = None,
+    ) -> SpeakerVerificationResult:
+        profile = self._load_profile()
+        if not profile or not profile.get("embedding"):
+            return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "尚未录入声纹，已允许唤醒。")
+        if not profile.get("enabled"):
+            return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "声纹模式已关闭，已允许唤醒。")
+
+        threshold_value = threshold if threshold is not None else profile.get("threshold")
+        threshold_value = float(threshold_value or self.DEFAULT_THRESHOLD)
         if profile.get("engine") != self.ENGINE:
-            return SpeakerVerificationResult(False, 0.0, threshold, "当前声纹档案来自旧算法，请重新录入声纹。")
+            return SpeakerVerificationResult(False, 0.0, threshold_value, "当前声纹档案来自旧算法，请重新录入声纹。")
 
         if len(pcm) < self.SAMPLE_RATE:
-            return SpeakerVerificationResult(False, 0.0, threshold, "唤醒语音太短，声纹无法确认。")
+            return SpeakerVerificationResult(False, 0.0, threshold_value, too_short_message)
 
         reference = [float(value) for value in profile["embedding"]]
         try:
             current = self._extract_embedding(pcm)
         except RuntimeError as exc:
-            return SpeakerVerificationResult(False, 0.0, threshold, str(exc))
+            return SpeakerVerificationResult(False, 0.0, threshold_value, str(exc))
 
         score = self._cosine_similarity(reference, current)
-        if score >= threshold:
-            return SpeakerVerificationResult(True, score, threshold, "声纹验证通过。")
-        return SpeakerVerificationResult(False, score, threshold, "声纹未通过，无法唤醒。")
+        if score >= threshold_value:
+            return SpeakerVerificationResult(True, score, threshold_value, accepted_message)
+        return SpeakerVerificationResult(False, score, threshold_value, rejected_message)
 
     def reset_profile(self) -> None:
         if self.profile_path.exists():
@@ -96,6 +154,12 @@ class SpeakerVerificationService:
             return json.loads(self.profile_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
+
+    def _write_profile(self, profile: dict) -> None:
+        self.profile_path.write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     def _extract_embedding(self, pcm: bytes) -> list[float]:
         try:

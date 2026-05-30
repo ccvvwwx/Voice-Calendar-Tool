@@ -25,9 +25,15 @@ QWEN_REALTIME_MODEL=qwen3.5-omni-plus-realtime
 QWEN_OMNI_VOICE=Tina
 QWEN_WAKE_PHRASE=小红小红
 QWEN_SLEEP_PHRASE=回答完毕
+QWEN_TURN_DETECTION=semantic_vad
+QWEN_SPEAKER_FILTER=1
+QWEN_SPEAKER_FILTER_THRESHOLD=
+QWEN_SPEAKER_FILTER_WINDOW_MS=1200
 ```
 
 当前桌面工具的语音输入、模型理解、工具调用决策和语音输出都使用 `qwen3.5-omni-plus-realtime`。模型听到日历请求后会调用本地 `execute_calendar_command` 工具执行添加、修改、删除、查询和定位，再用 `Tina` 音色自然回复。
+
+`QWEN_TURN_DETECTION=semantic_vad` 使用模型的语义轮次检测，减少附和声、短背景音和无意义声音触发打断。需要回退到普通服务端 VAD 时可设为 `server_vad`。
 
 语音会话启动后默认处于待命状态。说“小红小红”唤醒助手，说“回答完毕”让助手回到待命状态。
 
@@ -88,11 +94,24 @@ QWEN_SLEEP_PHRASE=回答完毕
 
 录入后，只有通过声纹验证的“小红小红”才会唤醒助手。声纹特征保存在本地 `data/speaker_profile.json`，不会保存原始录音。
 
+右键桌面角色或托盘图标，可以勾选“声纹模式（仅本人）”在两种运行方式之间切换：
+
+- 关闭：普通模式，保留已录入声纹，但不限制唤醒和语音输入。
+- 开启：声纹模式，只允许已录入声音唤醒，并过滤唤醒后的旁人声音。
+
+唤醒后会继续启用本地说话人过滤：如果已经录入声纹，麦克风音频会先在本地和已录入音色比对，只有通过验证的声音片段才会发送给 Qwen，降低旁人说话被模型识别的概率。可以通过 `.env` 调整：
+
+- `QWEN_SPEAKER_FILTER=1`：开启唤醒后的说话人过滤，设为 `0` 可关闭。
+- `QWEN_SPEAKER_FILTER_THRESHOLD=`：可选，覆盖声纹相似度阈值；同时作用于唤醒验证和唤醒后的说话人过滤，越高越严格。
+- `QWEN_SPEAKER_FILTER_WINDOW_MS=1200`：验证窗口长度，越长越稳但延迟越高。
+
 ## 桌面宠物操作
 
 - 左键拖拽：移动桌面宠物
 - 鼠标滚轮：放大或缩小桌面宠物
-- 右键菜单：开始/停止语音、查看日历、查看日程、恢复大小、隐藏
+- 右键菜单：开始/停止语音、查看日历、查看日程、形象替换、恢复大小、隐藏
+
+形象替换会同步切换界面主题色和 Qwen 回复音色：绿色形象使用 `Momo`，金色形象使用 `Katerina`，红色形象使用 `Cindy`。默认粉色形象使用 `Tina`。
 
 ## 动态状态
 

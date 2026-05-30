@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from app.calendar_dialog import CalendarDialog
 from app.pet_window import PetWindow
 from app.speaker_enroll_dialog import SpeakerEnrollDialog
+from app.theme import DEFAULT_THEME_ID, get_theme
 from app.tray import TrayController
 from calendar_core.event_service import EventService
 from calendar_core.reminder_service import ReminderService
@@ -39,10 +40,16 @@ class AppController(QObject):
         self.qwen_voice_client = qwen_voice_client
         self.speaker_verification = speaker_verification
         self.last_candidate_event_ids: list[int] = []
+        self.assistant_message_visible = False
+        self.settings_path = root_dir / "data" / "settings.json"
+        self.theme_id = self._load_settings().get("theme_id", DEFAULT_THEME_ID)
+        self.theme = get_theme(self.theme_id)
+        self.qwen_voice_client.set_voice(self.theme.voice)
 
-        self.pet_window = PetWindow(root_dir / "assets" / "pet.png")
-        self.tray = TrayController(self.pet_window)
+        self.pet_window = PetWindow(root_dir, self.theme)
+        self.tray = TrayController(self.pet_window, self.theme.id)
         self.calendar_dialog = CalendarDialog(event_service, self.pet_window)
+        self.calendar_dialog.set_theme(self.theme)
 
         self.reminder_timer = QTimer(self)
         self.reminder_timer.setInterval(30_000)
@@ -54,22 +61,28 @@ class AppController(QObject):
         self.pet_window.voice_start_requested.connect(self.start_voice)
         self.pet_window.voice_stop_requested.connect(self.stop_voice)
         self.pet_window.speaker_enroll_requested.connect(self.enroll_speaker)
+        self.pet_window.speaker_mode_changed.connect(self.set_speaker_mode_enabled)
+        self.pet_window.theme_changed.connect(self.set_theme)
         self.tray.calendar_requested.connect(self.show_calendar)
         self.tray.today_requested.connect(self.show_today)
         self.tray.upcoming_requested.connect(self.show_upcoming)
         self.tray.voice_start_requested.connect(self.start_voice)
         self.tray.voice_stop_requested.connect(self.stop_voice)
         self.tray.speaker_enroll_requested.connect(self.enroll_speaker)
+        self.tray.speaker_mode_changed.connect(self.set_speaker_mode_enabled)
+        self.tray.theme_changed.connect(self.set_theme)
         self.tray.quit_requested.connect(self.quit)
         self.qwen_voice_client.status_changed.connect(self._handle_voice_status)
         self.qwen_voice_client.transcript_delta.connect(self._handle_transcript_delta)
         self.qwen_voice_client.transcript_completed.connect(self._handle_transcript_completed)
         self.qwen_voice_client.assistant_delta.connect(self._handle_assistant_delta)
         self.qwen_voice_client.assistant_completed.connect(self._handle_assistant_completed)
+        self.qwen_voice_client.assistant_audio_finished.connect(self._handle_assistant_audio_finished)
         self.qwen_voice_client.wake_state_changed.connect(self._handle_wake_state_changed)
         self.qwen_voice_client.tool_call_requested.connect(self._handle_tool_call_requested)
         self.qwen_voice_client.error_occurred.connect(self._handle_voice_error)
         self.qwen_voice_client.voice_stop_requested.connect(self.stop_voice)
+        self._sync_speaker_mode_ui()
 
     def start(self) -> None:
         self.pet_window.show()
@@ -87,16 +100,53 @@ class AppController(QObject):
         self.qwen_voice_client.stop()
         self.pet_window.set_status("idle")
 
-    def enroll_speaker(self) -> None:
+    def enroll_speaker(self) -> bool:
         was_streaming = self.qwen_voice_client.streaming
         if was_streaming:
             self.qwen_voice_client.stop()
 
         dialog = SpeakerEnrollDialog(self.speaker_verification, self.pet_window)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.pet_window.show_message("声纹已录入。之后需要本人声音才能唤醒。", 5000)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        if accepted:
+            self._sync_speaker_mode_ui()
+            self.qwen_voice_client.refresh_speaker_filter()
+            self.pet_window.show_message("已切换为声纹模式，只识别已录入的声音。", 5000)
+        else:
+            self._sync_speaker_mode_ui()
         if was_streaming:
             self.start_voice()
+        return accepted
+
+    def set_speaker_mode_enabled(self, enabled: bool) -> None:
+        try:
+            self.speaker_verification.set_enabled(enabled)
+        except ValueError as exc:
+            self._sync_speaker_mode_ui()
+            QMessageBox.information(self.pet_window, "声纹模式", str(exc))
+            return
+
+        self._sync_speaker_mode_ui()
+        self.qwen_voice_client.refresh_speaker_filter()
+        if enabled:
+            self.pet_window.show_message("已切换为声纹模式，只识别已录入的声音。", 5000)
+        else:
+            self.pet_window.show_message("已切换为普通模式，不使用声纹限制。", 5000)
+
+    def _sync_speaker_mode_ui(self) -> None:
+        enabled = self.speaker_verification.is_enabled()
+        self.pet_window.set_speaker_mode_enabled(enabled)
+        self.tray.set_speaker_mode_enabled(enabled)
+
+    def set_theme(self, theme_id: str) -> None:
+        self.theme = get_theme(theme_id)
+        self.theme_id = self.theme.id
+        self.pet_window.set_theme(self.theme)
+        self.tray.set_theme_id(self.theme.id)
+        self.calendar_dialog.set_theme(self.theme)
+        self.qwen_voice_client.set_voice(self.theme.voice)
+        self._save_settings({"theme_id": self.theme.id})
+        voice_text = f"，音色：{self.theme.voice}" if self.theme.voice else ""
+        self.pet_window.show_message(f"已切换形象：{self.theme.label}{voice_text}", 2500)
 
     def show_calendar(self) -> None:
         self.calendar_dialog.refresh()
@@ -121,6 +171,7 @@ class AppController(QObject):
             self.pet_window.set_status("idle")
 
     def _handle_voice_status(self, message: str) -> None:
+        self.assistant_message_visible = False
         if "待命" in message:
             self.pet_window.set_status("idle")
         elif "聆听" in message or "说话" in message or "我在" in message:
@@ -135,19 +186,28 @@ class AppController(QObject):
         self.pet_window.set_status("listening" if awake else "idle")
 
     def _handle_transcript_delta(self, text: str) -> None:
+        self.assistant_message_visible = False
         self.pet_window.set_status("listening")
         self.pet_window.show_message(f"听到：{text}", 2500)
 
     def _handle_transcript_completed(self, transcript: str) -> None:
+        self.assistant_message_visible = False
         self.pet_window.set_status("listening")
         self.pet_window.show_message(f"你说：{transcript}", 4500)
 
     def _handle_assistant_delta(self, text: str) -> None:
+        self.assistant_message_visible = True
         self.pet_window.set_status("speaking")
-        self.pet_window.show_message(text, 4500)
+        self.pet_window.show_message(text, 0)
 
     def _handle_assistant_completed(self, _text: str) -> None:
         self.pet_window.set_status("listening")
+
+    def _handle_assistant_audio_finished(self) -> None:
+        self.pet_window.set_status("listening")
+        if self.assistant_message_visible:
+            self.pet_window.hide_message(1200)
+            self.assistant_message_visible = False
 
     def _handle_tool_call_requested(self, name: str, call_id: str, arguments: str) -> None:
         if name != "execute_calendar_command":
@@ -177,7 +237,7 @@ class AppController(QObject):
     def _apply_calendar_tool_result(self, result: CalendarToolResult) -> None:
         if result.candidate_event_ids:
             self.last_candidate_event_ids = result.candidate_event_ids
-        elif result.action == "query":
+        elif result.action in {"query", "delete"}:
             self.last_candidate_event_ids = []
 
         if result.close_detail:
@@ -273,6 +333,21 @@ class AppController(QObject):
     def _handle_voice_error(self, message: str) -> None:
         self.pet_window.set_status("idle")
         self.pet_window.show_message(f"语音错误：{message}", 9000)
+
+    def _load_settings(self) -> dict:
+        try:
+            return json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_settings(self, updates: dict) -> None:
+        settings = self._load_settings()
+        settings.update(updates)
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        self.settings_path.write_text(
+            json.dumps(settings, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     def quit(self) -> None:
         self.qwen_voice_client.stop()
