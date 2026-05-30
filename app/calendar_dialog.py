@@ -219,6 +219,7 @@ class CalendarDialog(QDialog):
         self.highlighted_event_id: int | None = None
         self.highlighted_date: QDate | None = None
         self.candidate_event_ids: list[int] = []
+        self.detail_event_id: int | None = None
         self.setWindowTitle("日历")
         self.resize(760, 500)
 
@@ -468,21 +469,29 @@ class CalendarDialog(QDialog):
             return False
 
         self.selected_event_id = event.id
+        self.detail_event_id = event.id
         self.show_date(event.start_at.date(), highlight_event_id=event.id)
-        end_at = event.end_at or event.start_at + timedelta(hours=1)
-        self.detail_title_label.setText(event.title)
-        self.detail_time_label.setText(
-            f"{event.start_at.strftime('%Y-%m-%d %H:%M')} - {end_at.strftime('%H:%M')}"
-        )
-        self.detail_reminder_label.setText(f"提前 {event.reminder_minutes} 分钟")
-        self.detail_notes.setPlainText(event.notes or "无备注")
+        self._render_event_detail(event)
         self.detail_panel.show()
         return True
 
     def close_event_detail(self) -> bool:
         was_visible = self.detail_panel.isVisible()
+        self.detail_event_id = None
         self.detail_panel.hide()
         return was_visible
+
+    def refresh_event_detail(self, event_id: int | None = None) -> None:
+        if not self.detail_panel.isVisible() or self.detail_event_id is None:
+            return
+        if event_id is not None and self.detail_event_id != event_id:
+            return
+
+        event = self.event_service.get_event(self.detail_event_id)
+        if event is None:
+            self.close_event_detail()
+            return
+        self._render_event_detail(event)
 
     def is_detail_open(self) -> bool:
         return self.detail_panel.isVisible()
@@ -495,6 +504,15 @@ class CalendarDialog(QDialog):
 
     def selected_event(self) -> CalendarEvent | None:
         return self._selected_event()
+
+    def _render_event_detail(self, event: CalendarEvent) -> None:
+        end_at = event.end_at or event.start_at + timedelta(hours=1)
+        self.detail_title_label.setText(event.title)
+        self.detail_time_label.setText(
+            f"{event.start_at.strftime('%Y-%m-%d %H:%M')} - {end_at.strftime('%H:%M')}"
+        )
+        self.detail_reminder_label.setText(f"提前 {event.reminder_minutes} 分钟")
+        self.detail_notes.setPlainText(event.notes or "无备注")
 
     def refresh(self) -> None:
         self._highlight_visible_month_events()
@@ -592,6 +610,7 @@ class CalendarDialog(QDialog):
             return
 
         self.highlight_change(updated.id, updated.start_at.date(), "update")
+        self.refresh_event_detail(updated.id)
 
     def _delete_selected_event(self) -> None:
         event = self._selected_event()
@@ -613,6 +632,7 @@ class CalendarDialog(QDialog):
         self.event_service.delete_event(event.id)
         if self.selected_event_id == event.id:
             self.selected_event_id = None
+        self.refresh_event_detail(event.id)
         self.highlight_change(None, event_date, "delete")
 
     def _selected_event(self) -> CalendarEvent | None:

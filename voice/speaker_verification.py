@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import json
+import math
+from array import array
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SpeakerVerificationResult:
+    ok: bool
+    score: float
+    threshold: float
+    message: str
+
+
+class SpeakerVerificationService:
+    PROFILE_VERSION = 1
+    SAMPLE_RATE = 16000
+    DEFAULT_THRESHOLD = 0.80
+    ENGINE = "resemblyzer"
+
+    def __init__(self, profile_path: Path) -> None:
+        self.profile_path = profile_path
+        self.profile_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def has_profile(self) -> bool:
+        profile = self._load_profile()
+        return bool(
+            profile
+            and profile.get("enabled")
+            and profile.get("engine") == self.ENGINE
+            and profile.get("embedding")
+        )
+
+    def enroll_from_pcm_segments(self, segments: list[bytes]) -> SpeakerVerificationResult:
+        clean_segments = [segment for segment in segments if len(segment) >= self.SAMPLE_RATE]
+        if len(clean_segments) < 3:
+            return SpeakerVerificationResult(False, 0.0, self.DEFAULT_THRESHOLD, "录音太短，请重新录入。")
+
+        try:
+            embeddings = [self._extract_embedding(segment) for segment in clean_segments]
+        except RuntimeError as exc:
+            return SpeakerVerificationResult(False, 0.0, self.DEFAULT_THRESHOLD, str(exc))
+
+        embedding = self._average_embeddings(embeddings)
+        profile = {
+            "version": self.PROFILE_VERSION,
+            "enabled": True,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "sample_rate": self.SAMPLE_RATE,
+            "threshold": self.DEFAULT_THRESHOLD,
+            "embedding": embedding,
+            "engine": self.ENGINE,
+        }
+        self.profile_path.write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "声纹录入完成。")
+
+    def verify_wake_audio(self, pcm: bytes) -> SpeakerVerificationResult:
+        profile = self._load_profile()
+        if not profile or not profile.get("enabled") or not profile.get("embedding"):
+            return SpeakerVerificationResult(True, 1.0, self.DEFAULT_THRESHOLD, "尚未录入声纹，已允许唤醒。")
+
+        threshold = float(profile.get("threshold") or self.DEFAULT_THRESHOLD)
+        if profile.get("engine") != self.ENGINE:
+            return SpeakerVerificationResult(False, 0.0, threshold, "当前声纹档案来自旧算法，请重新录入声纹。")
+
+        if len(pcm) < self.SAMPLE_RATE:
+            return SpeakerVerificationResult(False, 0.0, threshold, "唤醒语音太短，声纹无法确认。")
+
+        reference = [float(value) for value in profile["embedding"]]
+        try:
+            current = self._extract_embedding(pcm)
+        except RuntimeError as exc:
+            return SpeakerVerificationResult(False, 0.0, threshold, str(exc))
+
+        score = self._cosine_similarity(reference, current)
+        if score >= threshold:
+            return SpeakerVerificationResult(True, score, threshold, "声纹验证通过。")
+        return SpeakerVerificationResult(False, score, threshold, "声纹未通过，无法唤醒。")
+
+    def reset_profile(self) -> None:
+        if self.profile_path.exists():
+            self.profile_path.unlink()
+
+    def _load_profile(self) -> dict | None:
+        if not self.profile_path.exists():
+            return None
+        try:
+            return json.loads(self.profile_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _extract_embedding(self, pcm: bytes) -> list[float]:
+        try:
+            from resemblyzer import VoiceEncoder, preprocess_wav
+            import numpy as np
+        except ImportError as exc:
+            raise RuntimeError("缺少 resemblyzer 依赖，请先运行 pip install -r requirements.txt。") from exc
+
+        samples = self._pcm16_to_float_samples(pcm)
+        if not samples:
+            raise RuntimeError("录音为空，请重新录入。")
+
+        waveform = np.asarray(samples, dtype=np.float32)
+        processed = preprocess_wav(waveform, source_sr=self.SAMPLE_RATE)
+        encoder = self._voice_encoder(VoiceEncoder)
+        embedding = encoder.embed_utterance(processed)
+        return [float(value) for value in embedding.tolist()]
+
+    def _voice_encoder(self, encoder_class: Any) -> Any:
+        if not hasattr(self, "_encoder"):
+            self._encoder = encoder_class()
+        return self._encoder
+
+    def _pcm16_to_float_samples(self, pcm: bytes) -> list[float]:
+        values = array("h")
+        values.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+        return [max(-1.0, min(1.0, value / 32768)) for value in values]
+
+    def _average_embeddings(self, embeddings: list[list[float]]) -> list[float]:
+        width = min(len(embedding) for embedding in embeddings)
+        averaged = [
+            sum(embedding[index] for embedding in embeddings) / len(embeddings)
+            for index in range(width)
+        ]
+        return self._normalize(averaged)
+
+    def _normalize(self, values: list[float]) -> list[float]:
+        magnitude = math.sqrt(sum(value * value for value in values))
+        if magnitude <= 0:
+            return [0.0 for _value in values]
+        return [value / magnitude for value in values]
+
+    def _cosine_similarity(self, left: list[float], right: list[float]) -> float:
+        width = min(len(left), len(right))
+        if width == 0:
+            return 0.0
+        return sum(left[index] * right[index] for index in range(width))

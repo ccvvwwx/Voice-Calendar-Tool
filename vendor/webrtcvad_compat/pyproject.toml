@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webrtcvad"
+version = "2.0.14"
+description = "Compatibility metadata package that satisfies resemblyzer's webrtcvad dependency while installing webrtcvad-wheels."
+requires-python = ">=3.8"
+dependencies = ["webrtcvad-wheels==2.0.14"]
+
+[tool.setuptools]
+py-modules = []

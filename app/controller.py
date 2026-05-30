@@ -4,16 +4,18 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from app.calendar_dialog import CalendarDialog
 from app.pet_window import PetWindow
+from app.speaker_enroll_dialog import SpeakerEnrollDialog
 from app.tray import TrayController
 from calendar_core.event_service import EventService
 from calendar_core.reminder_service import ReminderService
 from voice.agent import VoiceAgent
 from voice.calendar_tool import CalendarToolResult, CalendarToolService
 from voice.qwen_realtime import QwenRealtimeVoiceClient
+from voice.speaker_verification import SpeakerVerificationService
 
 
 class AppController(QObject):
@@ -25,6 +27,7 @@ class AppController(QObject):
         reminder_service: ReminderService,
         voice_agent: VoiceAgent,
         qwen_voice_client: QwenRealtimeVoiceClient,
+        speaker_verification: SpeakerVerificationService,
     ) -> None:
         super().__init__()
         self.app = app
@@ -34,6 +37,7 @@ class AppController(QObject):
         self.voice_agent = voice_agent
         self.calendar_tool = CalendarToolService(event_service, voice_agent)
         self.qwen_voice_client = qwen_voice_client
+        self.speaker_verification = speaker_verification
         self.last_candidate_event_ids: list[int] = []
 
         self.pet_window = PetWindow(root_dir / "assets" / "pet.png")
@@ -49,11 +53,13 @@ class AppController(QObject):
         self.pet_window.upcoming_requested.connect(self.show_upcoming)
         self.pet_window.voice_start_requested.connect(self.start_voice)
         self.pet_window.voice_stop_requested.connect(self.stop_voice)
+        self.pet_window.speaker_enroll_requested.connect(self.enroll_speaker)
         self.tray.calendar_requested.connect(self.show_calendar)
         self.tray.today_requested.connect(self.show_today)
         self.tray.upcoming_requested.connect(self.show_upcoming)
         self.tray.voice_start_requested.connect(self.start_voice)
         self.tray.voice_stop_requested.connect(self.stop_voice)
+        self.tray.speaker_enroll_requested.connect(self.enroll_speaker)
         self.tray.quit_requested.connect(self.quit)
         self.qwen_voice_client.status_changed.connect(self._handle_voice_status)
         self.qwen_voice_client.transcript_delta.connect(self._handle_transcript_delta)
@@ -63,6 +69,7 @@ class AppController(QObject):
         self.qwen_voice_client.wake_state_changed.connect(self._handle_wake_state_changed)
         self.qwen_voice_client.tool_call_requested.connect(self._handle_tool_call_requested)
         self.qwen_voice_client.error_occurred.connect(self._handle_voice_error)
+        self.qwen_voice_client.voice_stop_requested.connect(self.stop_voice)
 
     def start(self) -> None:
         self.pet_window.show()
@@ -79,6 +86,17 @@ class AppController(QObject):
     def stop_voice(self) -> None:
         self.qwen_voice_client.stop()
         self.pet_window.set_status("idle")
+
+    def enroll_speaker(self) -> None:
+        was_streaming = self.qwen_voice_client.streaming
+        if was_streaming:
+            self.qwen_voice_client.stop()
+
+        dialog = SpeakerEnrollDialog(self.speaker_verification, self.pet_window)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.pet_window.show_message("声纹已录入。之后需要本人声音才能唤醒。", 5000)
+        if was_streaming:
+            self.start_voice()
 
     def show_calendar(self) -> None:
         self.calendar_dialog.refresh()
@@ -172,6 +190,9 @@ class AppController(QObject):
         if result.open_detail and result.event_id is not None:
             self.calendar_dialog.open_event_detail(result.event_id)
             return
+
+        if result.action in {"update", "delete"}:
+            self.calendar_dialog.refresh_event_detail(result.event_id)
 
         if result.open_date is not None:
             self.calendar_dialog.show_date(

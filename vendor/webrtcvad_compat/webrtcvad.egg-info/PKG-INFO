@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: webrtcvad
+Version: 2.0.14
+Summary: Compatibility metadata package that satisfies resemblyzer's webrtcvad dependency while installing webrtcvad-wheels.
+Requires-Python: >=3.8
+Requires-Dist: webrtcvad-wheels==2.0.14

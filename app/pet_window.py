@@ -21,6 +21,7 @@ class PetWindow(QWidget):
     upcoming_requested = Signal()
     voice_start_requested = Signal()
     voice_stop_requested = Signal()
+    speaker_enroll_requested = Signal()
 
     def __init__(self, image_path: Path) -> None:
         super().__init__()
@@ -120,6 +121,7 @@ class PetWindow(QWidget):
         menu = QMenu(self)
         voice_start_action = QAction("开始语音", self)
         voice_stop_action = QAction("停止语音", self)
+        speaker_enroll_action = QAction("录入声纹", self)
         calendar_action = QAction("查看日历", self)
         today_action = QAction("查看今天", self)
         upcoming_action = QAction("查看本周", self)
@@ -128,6 +130,7 @@ class PetWindow(QWidget):
 
         voice_start_action.triggered.connect(self.voice_start_requested.emit)
         voice_stop_action.triggered.connect(self.voice_stop_requested.emit)
+        speaker_enroll_action.triggered.connect(self.speaker_enroll_requested.emit)
         calendar_action.triggered.connect(self.calendar_requested.emit)
         today_action.triggered.connect(self.today_requested.emit)
         upcoming_action.triggered.connect(self.upcoming_requested.emit)
@@ -136,6 +139,7 @@ class PetWindow(QWidget):
 
         menu.addAction(voice_start_action)
         menu.addAction(voice_stop_action)
+        menu.addAction(speaker_enroll_action)
         menu.addSeparator()
         menu.addAction(calendar_action)
         menu.addAction(today_action)

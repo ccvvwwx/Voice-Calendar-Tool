@@ -11,6 +11,7 @@ class TrayController(QObject):
     calendar_requested = Signal()
     today_requested = Signal()
     upcoming_requested = Signal()
+    speaker_enroll_requested = Signal()
     quit_requested = Signal()
 
     def __init__(self, parent: QWidget) -> None:
@@ -28,6 +29,7 @@ class TrayController(QObject):
         show_action = QAction("显示", parent)
         voice_start_action = QAction("开始语音", parent)
         voice_stop_action = QAction("停止语音", parent)
+        speaker_enroll_action = QAction("录入声纹", parent)
         calendar_action = QAction("查看日历", parent)
         today_action = QAction("查看今天", parent)
         upcoming_action = QAction("查看本周", parent)
@@ -36,6 +38,7 @@ class TrayController(QObject):
         show_action.triggered.connect(self.parent_window.show)
         voice_start_action.triggered.connect(self.voice_start_requested.emit)
         voice_stop_action.triggered.connect(self.voice_stop_requested.emit)
+        speaker_enroll_action.triggered.connect(self.speaker_enroll_requested.emit)
         calendar_action.triggered.connect(self.calendar_requested.emit)
         today_action.triggered.connect(self.today_requested.emit)
         upcoming_action.triggered.connect(self.upcoming_requested.emit)
@@ -45,6 +48,7 @@ class TrayController(QObject):
         menu.addSeparator()
         menu.addAction(voice_start_action)
         menu.addAction(voice_stop_action)
+        menu.addAction(speaker_enroll_action)
         menu.addSeparator()
         menu.addAction(calendar_action)
         menu.addAction(today_action)

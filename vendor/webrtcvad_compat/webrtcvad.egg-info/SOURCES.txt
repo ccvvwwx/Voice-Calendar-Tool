@@ -1,0 +1,6 @@
+pyproject.toml
+webrtcvad.egg-info/PKG-INFO
+webrtcvad.egg-info/SOURCES.txt
+webrtcvad.egg-info/dependency_links.txt
+webrtcvad.egg-info/requires.txt
+webrtcvad.egg-info/top_level.txt
