@@ -18,6 +18,7 @@ from PySide6.QtNetwork import QAbstractSocket, QNetworkRequest
 from PySide6.QtWebSockets import QWebSocket
 
 from voice.env import load_dotenv
+from voice.speaker_verification import SpeakerVerificationService
 
 
 @dataclass(frozen=True)
@@ -39,11 +40,18 @@ class QwenRealtimeVoiceClient(QObject):
     assistant_completed = Signal(str)
     wake_state_changed = Signal(bool)
     tool_call_requested = Signal(str, str, str)
+    voice_stop_requested = Signal()
     error_occurred = Signal(str)
 
-    def __init__(self, root_dir: Path, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        root_dir: Path,
+        speaker_verification: SpeakerVerificationService | None = None,
+        parent: QObject | None = None,
+    ) -> None:
         super().__init__(parent)
         self.root_dir = root_dir
+        self.speaker_verification = speaker_verification
         self.websocket = QWebSocket()
         self.audio_source: QAudioSource | None = None
         self.audio_io = None
@@ -61,6 +69,10 @@ class QwenRealtimeVoiceClient(QObject):
         self.current_transcript = ""
         self.current_assistant_text = ""
         self.handled_tool_call_ids: set[str] = set()
+        self.recent_input_pcm = bytearray()
+        self.max_recent_input_bytes = 16000 * 2 * 4
+        self.voice_stop_requested_by_speech = False
+        self.last_wake_rejected_at = 0.0
 
         self.websocket.connected.connect(self._handle_connected)
         self.websocket.disconnected.connect(self._handle_disconnected)
@@ -90,6 +102,7 @@ class QwenRealtimeVoiceClient(QObject):
         request.setRawHeader(b"User-Agent", b"voice-calendar-pet/0.1")
 
         self.config = config
+        self.voice_stop_requested_by_speech = False
         self.status_changed.emit("正在连接 Qwen Realtime...")
         self.websocket.open(request)
 
@@ -101,6 +114,7 @@ class QwenRealtimeVoiceClient(QObject):
         self.connected = False
         self.streaming = False
         self.awake = False
+        self.voice_stop_requested_by_speech = False
         self.handled_tool_call_ids.clear()
         self.wake_state_changed.emit(False)
         self.status_changed.emit("语音会话已停止。")
@@ -342,6 +356,7 @@ class QwenRealtimeVoiceClient(QObject):
         if not chunk:
             return
         pcm = self._to_qwen_pcm(chunk, self.audio_format)
+        self._cache_recent_input_audio(pcm)
 
         self._send_event(
             {
@@ -373,6 +388,9 @@ class QwenRealtimeVoiceClient(QObject):
         elif event_type == "conversation.item.input_audio_transcription.delta":
             text = (event.get("text") or "") + (event.get("stash") or "")
             if text:
+                if self._contains_voice_stop_phrase(text):
+                    self._request_voice_stop()
+                    return
                 self.current_transcript = text
                 state_changed = self._update_wake_state_from_text(text)
                 if self.awake and not state_changed:
@@ -381,10 +399,13 @@ class QwenRealtimeVoiceClient(QObject):
             transcript = event.get("transcript") or self.current_transcript
             transcript = transcript.strip()
             if transcript:
+                if self._contains_voice_stop_phrase(transcript):
+                    self._request_voice_stop()
+                    return
                 state_changed = self._update_wake_state_from_text(transcript)
                 if self.awake and not self._contains_sleep_phrase(transcript):
                     self.transcript_completed.emit(transcript)
-                elif not state_changed:
+                elif not state_changed and not self._recent_wake_rejected():
                     self.status_changed.emit(f"待命中。请说“{self.config.wake_phrase}”唤醒我。")
         elif event_type == "response.text.delta":
             delta = event.get("delta") or ""
@@ -455,12 +476,27 @@ class QwenRealtimeVoiceClient(QObject):
 
         if self._contains_wake_phrase(normalized):
             if not self.awake:
+                verification = self._verify_wake_speaker()
+                if not verification.ok:
+                    self.last_wake_rejected_at = time.monotonic()
+                    self.status_changed.emit(
+                        f"{verification.message}（分数 {verification.score:.2f}，阈值 {verification.threshold:.2f}）"
+                    )
+                    self.wake_state_changed.emit(False)
+                    return True
                 self.awake = True
                 self.current_assistant_text = ""
                 self.wake_state_changed.emit(True)
-                self.status_changed.emit("我在，请说。")
+                self.status_changed.emit(f"{verification.message}我在，请说。")
                 return True
         return False
+
+    def _verify_wake_speaker(self):
+        if self.speaker_verification is None:
+            from voice.speaker_verification import SpeakerVerificationResult
+
+            return SpeakerVerificationResult(True, 1.0, 0.0, "未启用声纹验证。")
+        return self.speaker_verification.verify_wake_audio(bytes(self.recent_input_pcm))
 
     def _contains_wake_phrase(self, text: str) -> bool:
         return self._normalize_trigger_text(self.config.wake_phrase) in text
@@ -468,8 +504,57 @@ class QwenRealtimeVoiceClient(QObject):
     def _contains_sleep_phrase(self, text: str) -> bool:
         return self._normalize_trigger_text(self.config.sleep_phrase) in text
 
+    def _contains_voice_stop_phrase(self, text: str) -> bool:
+        normalized = self._normalize_trigger_text(text)
+        exact_phrases = {
+            "结束会话",
+            "关闭会话",
+            "停止会话",
+            "退出会话",
+            "结束对话",
+            "关闭对话",
+            "停止对话",
+            "退出对话",
+        }
+        if normalized in exact_phrases:
+            return True
+
+        contains_phrases = (
+            "关闭语音",
+            "停止语音",
+            "退出语音",
+            "结束语音",
+            "关闭助手",
+            "停止助手",
+            "退出助手",
+            "结束助手",
+            "关闭语音助手",
+            "停止语音助手",
+            "不要听了",
+            "别听了",
+            "关闭麦克风",
+            "停止监听",
+            "结束监听",
+        )
+        return any(self._normalize_trigger_text(phrase) in normalized for phrase in contains_phrases)
+
+    def _request_voice_stop(self) -> None:
+        if self.voice_stop_requested_by_speech:
+            return
+        self.voice_stop_requested_by_speech = True
+        self.status_changed.emit("正在关闭语音会话...")
+        self.voice_stop_requested.emit()
+
+    def _recent_wake_rejected(self) -> bool:
+        return time.monotonic() - self.last_wake_rejected_at < 3.0
+
     def _normalize_trigger_text(self, text: str) -> str:
         return "".join(char for char in text if char.isalnum())
+
+    def _cache_recent_input_audio(self, pcm: bytes) -> None:
+        self.recent_input_pcm.extend(pcm)
+        if len(self.recent_input_pcm) > self.max_recent_input_bytes:
+            del self.recent_input_pcm[: len(self.recent_input_pcm) - self.max_recent_input_bytes]
 
     def _handle_function_call(self, event: dict) -> None:
         name = str(event.get("name") or "")
