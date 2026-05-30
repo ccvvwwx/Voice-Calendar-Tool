@@ -145,8 +145,19 @@ class QwenRealtimeVoiceClient(QObject):
                 "你是一个中文语音日历助手。用户通过语音管理日历。"
                 f"{self._current_datetime_instruction()}"
                 "用户说出“小红小红”后才开始正式交互；用户说出“回答完毕”表示本轮交互结束。"
-                "当用户想添加、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
+                "当用户想添加、修改、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
                 "当用户想打开、显示、关闭或隐藏日历窗口时，也必须调用 execute_calendar_command 工具。"
+                "调用工具时优先使用结构化字段，不要只塞一整句 command。"
+                "创建或修改日程时，title 必须是简短标题，通常不超过 15 个中文字符；"
+                "notes 保留用户提到的详细背景、人物、地点、材料和补充要求。"
+                "start_at 和 end_at 必须使用 YYYY-MM-DD HH:MM，保留分钟精度；"
+                "如果用户说三点半、九点零五、一刻等，也要换算到分钟。"
+                "删除、修改或查询具体日程时，如果用户没有说编号，要在 target 中写入 date、time_hint 和 query，"
+                "query 用于匹配标题或备注，例如“团队晨会”“和小王的会”“刚刚添加的那个”。"
+                "用户问“今天有什么日程”“有哪些安排”时 action 用 query，只列出并打开对应日期；"
+                "用户说“看第二个”“定位下午三点那个”时 action 用 select；"
+                "用户说“查看这个日程”“打开需求评审详情”“看看下午三点那个会”时 action 用 detail；"
+                "用户说“关闭这个日程”“收起详情”时 action 用 close_detail。"
                 "不要凭空假设日历数据。拿到工具结果后，用自然、简短、口语化的中文直接回复用户。"
                 "如果用户只是闲聊或问你能做什么，可以直接用中文语音回复。"
             ),
@@ -160,16 +171,98 @@ class QwenRealtimeVoiceClient(QObject):
                 {
                     "type": "function",
                     "name": "execute_calendar_command",
-                    "description": "执行用户的日历管理请求，包括添加、删除、查看日程或提醒，以及打开、关闭、显示、隐藏本地日历窗口。",
+                    "description": "执行用户的日历管理请求。优先传结构化字段，只有无法结构化时才传 command。",
                     "parameters": {
                         "type": "object",
                         "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "create",
+                                    "update",
+                                    "delete",
+                                    "query",
+                                    "select",
+                                    "detail",
+                                    "close_detail",
+                                    "open",
+                                    "close",
+                                ],
+                                "description": "日历操作类型：query 列出日程，select 滚动定位某个日程，detail 打开某个日程详情，close_detail 关闭详情。",
+                            },
+                            "event_id": {
+                                "type": "integer",
+                                "description": "用户明确说出的日程编号，例如“删除 3”中的 3。没有编号时不要编造。",
+                            },
+                            "title": {
+                                "type": "string",
+                                "description": "简短日程标题，概括要做什么，不超过 15 个中文字符。详细内容放 notes。",
+                            },
+                            "notes": {
+                                "type": "string",
+                                "description": "日程详细备注，保留人物、地点、材料、上下文、用户额外嘱咐等信息。",
+                            },
+                            "start_at": {
+                                "type": "string",
+                                "description": "开始时间，格式 YYYY-MM-DD HH:MM，必须保留分钟精度。",
+                            },
+                            "end_at": {
+                                "type": "string",
+                                "description": "结束时间，格式 YYYY-MM-DD HH:MM，必须晚于 start_at。用户没说时可省略，本地默认 1 小时。",
+                            },
+                            "date": {
+                                "type": "string",
+                                "description": "查看、定位或打开的日期，格式 YYYY-MM-DD。",
+                            },
+                            "query": {
+                                "type": "string",
+                                "description": "用于查找日程的描述关键词，可来自标题、备注、人物或地点，例如“团队晨会”“和小王”。",
+                            },
+                            "time_hint": {
+                                "type": "string",
+                                "description": "用户描述的具体时间提示，格式 HH:MM，例如 09:05、15:30。",
+                            },
+                            "ordinal": {
+                                "type": "integer",
+                                "description": "用户说第几个日程时填写，从 1 开始，例如“第二个”填 2。",
+                            },
+                            "reminder_minutes": {
+                                "type": "integer",
+                                "description": "提前提醒分钟数，用户没有要求时可省略。",
+                            },
+                            "target": {
+                                "type": "object",
+                                "description": "修改、删除、查询时用于定位目标日程的条件。没有 event_id 时必须尽量填写。",
+                                "properties": {
+                                    "event_id": {"type": "integer"},
+                                    "date": {
+                                        "type": "string",
+                                        "description": "目标日期，格式 YYYY-MM-DD。",
+                                    },
+                                    "time_hint": {
+                                        "type": "string",
+                                        "description": "目标时间提示，格式 HH:MM。",
+                                    },
+                                    "ordinal": {
+                                        "type": "integer",
+                                        "description": "候选列表中的第几个，从 1 开始。",
+                                    },
+                                    "query": {
+                                        "type": "string",
+                                        "description": "目标日程描述关键词，用于匹配标题或备注。",
+                                    },
+                                    "recent": {
+                                        "type": "string",
+                                        "description": "用户说“刚刚添加的”“最近的”时填 latest。",
+                                    },
+                                },
+                            },
                             "command": {
                                 "type": "string",
-                                "description": "保留日期、时间和事件内容的中文日历命令，例如：添加 明天 9:00 团队晨会、查看 今天、删除 3、打开日历、关闭日历。",
-                            }
+                                "description": "兼容旧命令的 fallback，例如：添加 明天 9:00 到 10:00 团队晨会。只有无法结构化时才使用。",
+                            },
                         },
-                        "required": ["command"],
+                        "required": ["action"],
                     },
                 }
             ],

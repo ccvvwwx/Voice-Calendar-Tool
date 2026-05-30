@@ -2,18 +2,20 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 
-from PySide6.QtCore import QDate, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QTextCharFormat
+from PySide6.QtCore import QDate, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QTextCharFormat
 from PySide6.QtWidgets import (
     QCalendarWidget,
     QDialog,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSplitter,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -23,10 +25,200 @@ from calendar_core.event_service import EventService
 from calendar_core.models import CalendarEvent
 
 
+class DayTimelineWidget(QWidget):
+    event_selected = Signal(int)
+    event_activated = Signal(int)
+
+    HOUR_HEIGHT = 52
+    TOP_PADDING = 18
+    LEFT_GUTTER = 56
+    RIGHT_PADDING = 12
+    MIN_EVENT_HEIGHT = 42
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.events: list[CalendarEvent] = []
+        self.selected_event_id: int | None = None
+        self.highlighted_event_id: int | None = None
+        self.candidate_event_ids: set[int] = set()
+        self._event_rects: dict[int, QRectF] = {}
+        self.setMinimumHeight(self.TOP_PADDING * 2 + self.HOUR_HEIGHT * 24)
+        self.setMinimumWidth(300)
+        self.setMouseTracking(True)
+
+    def set_events(
+        self,
+        events: list[CalendarEvent],
+        selected_event_id: int | None = None,
+        highlighted_event_id: int | None = None,
+        candidate_event_ids: list[int] | None = None,
+    ) -> None:
+        self.events = events
+        if selected_event_id is not None and any(event.id == selected_event_id for event in events):
+            self.selected_event_id = selected_event_id
+        elif self.selected_event_id not in {event.id for event in events}:
+            self.selected_event_id = None
+        self.highlighted_event_id = highlighted_event_id
+        self.candidate_event_ids = set(candidate_event_ids or [])
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._event_rects.clear()
+        self._draw_grid(painter)
+        if not self.events:
+            painter.setPen(QColor("#8a5a6d"))
+            painter.drawText(
+                QRectF(self.LEFT_GUTTER + 12, self._y_for_minute(8 * 60), self.width() - self.LEFT_GUTTER - 24, 32),
+                Qt.AlignmentFlag.AlignCenter,
+                "当天没有日程",
+            )
+            return
+        self._draw_events(painter)
+
+    def mousePressEvent(self, event) -> None:
+        event_id = self._event_at(event.position())
+        if event_id is None:
+            self.selected_event_id = None
+            self.update()
+            return
+        self.selected_event_id = event_id
+        self.event_selected.emit(event_id)
+        self.update()
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        event_id = self._event_at(event.position())
+        if event_id is not None:
+            self.selected_event_id = event_id
+            self.event_activated.emit(event_id)
+            self.update()
+
+    def _draw_grid(self, painter: QPainter) -> None:
+        painter.fillRect(self.rect(), QColor("#fff8fb"))
+        timeline_left = self.LEFT_GUTTER
+        timeline_right = self.width() - self.RIGHT_PADDING
+        painter.setPen(QPen(QColor("#f3bfd2"), 1))
+        painter.drawLine(
+            QPointF(timeline_left, self.TOP_PADDING),
+            QPointF(timeline_left, self._y_for_minute(1440)),
+        )
+
+        for hour in range(25):
+            y = self._y_for_minute(hour * 60)
+            color = QColor("#edb2ca") if hour % 3 == 0 else QColor("#f7d9e6")
+            painter.setPen(QPen(color, 1))
+            painter.drawLine(QPointF(timeline_left, y), QPointF(timeline_right, y))
+            if hour < 24:
+                painter.setPen(QColor("#8a5a6d"))
+                painter.drawText(8, int(y) + 4, 42, 18, Qt.AlignmentFlag.AlignRight, f"{hour:02d}:00")
+
+    def _draw_events(self, painter: QPainter) -> None:
+        layouts = self._event_layouts()
+        content_left = self.LEFT_GUTTER + 12
+        content_width = max(80.0, self.width() - content_left - self.RIGHT_PADDING)
+
+        for event, start_minute, end_minute, column, column_count in layouts:
+            gap = 6
+            width = (content_width - gap * (column_count - 1)) / column_count
+            x = content_left + column * (width + gap)
+            y = self._y_for_minute(start_minute) + 3
+            height = max(self.MIN_EVENT_HEIGHT, self._y_for_minute(end_minute) - self._y_for_minute(start_minute) - 6)
+            rect = QRectF(x, y, width, height)
+            self._event_rects[event.id] = rect
+
+            is_highlighted = event.id == self.highlighted_event_id
+            is_selected = event.id == self.selected_event_id
+            is_candidate = event.id in self.candidate_event_ids
+            fill = QColor("#ffe3ee" if is_highlighted else "#fff0f6")
+            border = QColor("#ef7fa8" if is_highlighted else "#ebb0c7")
+            if is_candidate:
+                fill = QColor("#ffeaf2")
+                border = QColor("#e56c99")
+            if is_selected:
+                fill = QColor("#ffd2e3")
+                border = QColor("#d64f86")
+
+            painter.setPen(QPen(border, 2 if is_highlighted or is_selected or is_candidate else 1))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 7, 7)
+
+            title_rect = rect.adjusted(8, 6, -8, -24)
+            painter.setPen(QColor("#4f3340"))
+            font = self.font()
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap, event.title)
+
+            font.setBold(False)
+            font.setPointSize(max(8, font.pointSize() - 1))
+            painter.setFont(font)
+            painter.setPen(QColor("#8a5a6d"))
+            time_text = f"{event.start_at.strftime('%H:%M')} - {self._display_end_at(event).strftime('%H:%M')}"
+            painter.drawText(rect.adjusted(8, height - 22, -8, -4), Qt.AlignmentFlag.AlignLeft, time_text)
+
+    def _event_layouts(self) -> list[tuple[CalendarEvent, int, int, int, int]]:
+        items: list[tuple[CalendarEvent, int, int]] = []
+        for event in sorted(self.events, key=lambda value: (value.start_at, self._display_end_at(value))):
+            start_minute = max(0, min(1440, event.start_at.hour * 60 + event.start_at.minute))
+            end_at = self._display_end_at(event)
+            end_minute = end_at.hour * 60 + end_at.minute
+            if end_at.date() > event.start_at.date():
+                end_minute = 1440
+            end_minute = max(start_minute + 15, min(1440, end_minute))
+            items.append((event, start_minute, end_minute))
+
+        layouts: list[tuple[CalendarEvent, int, int, int, int]] = []
+        index = 0
+        while index < len(items):
+            cluster = [items[index]]
+            cluster_end = items[index][2]
+            index += 1
+            while index < len(items) and items[index][1] < cluster_end:
+                cluster.append(items[index])
+                cluster_end = max(cluster_end, items[index][2])
+                index += 1
+
+            active: list[tuple[int, int]] = []
+            assigned: list[tuple[CalendarEvent, int, int, int]] = []
+            max_columns = 1
+            for event, start_minute, end_minute in cluster:
+                active = [(column, end) for column, end in active if end > start_minute]
+                used_columns = {column for column, _end in active}
+                column = 0
+                while column in used_columns:
+                    column += 1
+                active.append((column, end_minute))
+                max_columns = max(max_columns, column + 1)
+                assigned.append((event, start_minute, end_minute, column))
+
+            layouts.extend(
+                (event, start_minute, end_minute, column, max_columns)
+                for event, start_minute, end_minute, column in assigned
+            )
+        return layouts
+
+    def _display_end_at(self, event: CalendarEvent) -> datetime:
+        return event.end_at or event.start_at + timedelta(hours=1)
+
+    def _event_at(self, point: QPointF) -> int | None:
+        for event_id, rect in sorted(self._event_rects.items(), key=lambda item: item[1].width()):
+            if rect.contains(point):
+                return event_id
+        return None
+
+    def _y_for_minute(self, minute: int) -> float:
+        return self.TOP_PADDING + minute / 60 * self.HOUR_HEIGHT
+
+
 class CalendarDialog(QDialog):
     def __init__(self, event_service: EventService, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.event_service = event_service
+        self.selected_event_id: int | None = None
+        self.highlighted_event_id: int | None = None
+        self.highlighted_date: QDate | None = None
+        self.candidate_event_ids: list[int] = []
         self.setWindowTitle("日历")
         self.resize(760, 500)
 
@@ -42,9 +234,75 @@ class CalendarDialog(QDialog):
         self.event_count = QLabel(self)
         self.event_count.setObjectName("eventCount")
 
-        self.event_list = QListWidget(self)
-        self.event_list.setAlternatingRowColors(True)
-        self.event_list.itemDoubleClicked.connect(lambda _item: self._edit_selected_event())
+        self.timeline = DayTimelineWidget(self)
+        self.timeline.event_selected.connect(self._select_event)
+        self.timeline.event_activated.connect(self.open_event_detail)
+
+        self.timeline_scroll = QScrollArea(self)
+        self.timeline_scroll.setWidget(self.timeline)
+        self.timeline_scroll.setWidgetResizable(True)
+        self.timeline_scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        self.highlight_timer = QTimer(self)
+        self.highlight_timer.setSingleShot(True)
+        self.highlight_timer.timeout.connect(self._clear_recent_highlight)
+
+        self.detail_panel = QFrame(self)
+        self.detail_panel.setObjectName("detailPanel")
+        self.detail_panel.hide()
+
+        detail_header = QHBoxLayout()
+        detail_header.setContentsMargins(0, 0, 0, 0)
+        detail_title = QLabel("日程详情", self.detail_panel)
+        detail_title.setObjectName("detailHeader")
+        detail_close_button = QPushButton("×", self.detail_panel)
+        detail_close_button.setObjectName("detailCloseButton")
+        detail_close_button.setFixedSize(28, 28)
+        detail_close_button.clicked.connect(self.close_event_detail)
+        detail_header.addWidget(detail_title)
+        detail_header.addStretch(1)
+        detail_header.addWidget(detail_close_button)
+
+        self.detail_title_label = QLabel(self.detail_panel)
+        self.detail_title_label.setObjectName("detailTitle")
+        self.detail_title_label.setWordWrap(True)
+
+        self.detail_time_label = QLabel(self.detail_panel)
+        self.detail_time_label.setObjectName("detailMeta")
+        self.detail_reminder_label = QLabel(self.detail_panel)
+        self.detail_reminder_label.setObjectName("detailMeta")
+
+        self.detail_notes = QTextEdit(self.detail_panel)
+        self.detail_notes.setObjectName("detailNotes")
+        self.detail_notes.setReadOnly(True)
+        self.detail_notes.setMaximumHeight(96)
+
+        detail_edit_button = QPushButton("编辑", self.detail_panel)
+        detail_delete_button = QPushButton("删除", self.detail_panel)
+        detail_edit_button.clicked.connect(self._edit_selected_event)
+        detail_delete_button.clicked.connect(self._delete_selected_event)
+
+        detail_actions = QHBoxLayout()
+        detail_actions.addWidget(detail_edit_button)
+        detail_actions.addWidget(detail_delete_button)
+        detail_actions.addStretch(1)
+
+        detail_layout = QVBoxLayout(self.detail_panel)
+        detail_layout.setContentsMargins(12, 10, 12, 12)
+        detail_layout.setSpacing(8)
+        detail_layout.addLayout(detail_header)
+        detail_layout.addWidget(self.detail_title_label)
+        detail_meta_layout = QGridLayout()
+        detail_meta_layout.setContentsMargins(0, 0, 0, 0)
+        detail_meta_layout.setHorizontalSpacing(10)
+        detail_meta_layout.setVerticalSpacing(4)
+        detail_meta_layout.addWidget(QLabel("时间", self.detail_panel), 0, 0)
+        detail_meta_layout.addWidget(self.detail_time_label, 0, 1)
+        detail_meta_layout.addWidget(QLabel("提醒", self.detail_panel), 1, 0)
+        detail_meta_layout.addWidget(self.detail_reminder_label, 1, 1)
+        detail_layout.addLayout(detail_meta_layout)
+        detail_layout.addWidget(self.detail_notes)
+        detail_layout.addLayout(detail_actions)
 
         add_button = QPushButton("新增", self)
         edit_button = QPushButton("编辑", self)
@@ -63,7 +321,8 @@ class CalendarDialog(QDialog):
         right_layout.setSpacing(10)
         right_layout.addWidget(self.date_title)
         right_layout.addWidget(self.event_count)
-        right_layout.addWidget(self.event_list, 1)
+        right_layout.addWidget(self.timeline_scroll, 1)
+        right_layout.addWidget(self.detail_panel)
 
         button_row = QHBoxLayout()
         button_row.addWidget(add_button)
@@ -110,15 +369,46 @@ class CalendarDialog(QDialog):
                 color: #8a5a6d;
                 font-size: 13px;
             }
-            QListWidget {
-                background: rgba(255, 255, 255, 220);
+            QLabel#detailHeader {
+                color: #8a5a6d;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            QLabel#detailTitle {
+                color: #4f3340;
+                font-size: 17px;
+                font-weight: 800;
+            }
+            QLabel#detailMeta {
+                color: #4f3340;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QFrame#detailPanel {
+                background: rgba(255, 240, 246, 235);
                 border: 1px solid rgba(235, 128, 168, 180);
                 border-radius: 8px;
-                padding: 6px;
-                color: #4f3340;
             }
-            QListWidget::item {
-                padding: 8px;
+            QTextEdit#detailNotes {
+                background: rgba(255, 255, 255, 210);
+                color: #4f3340;
+                border: 1px solid rgba(235, 128, 168, 120);
+                border-radius: 6px;
+                padding: 6px;
+            }
+            QPushButton#detailCloseButton {
+                background: rgba(255, 255, 255, 190);
+                color: #b5165a;
+                border: 1px solid rgba(235, 128, 168, 160);
+                border-radius: 6px;
+                padding: 0;
+                font-size: 17px;
+                font-weight: 800;
+            }
+            QScrollArea {
+                background: rgba(255, 255, 255, 180);
+                border: 1px solid rgba(235, 128, 168, 180);
+                border-radius: 8px;
             }
             QPushButton {
                 background: #ef7fa8;
@@ -141,9 +431,96 @@ class CalendarDialog(QDialog):
         self.raise_()
         self.activateWindow()
 
+    def show_date(
+        self,
+        date_value,
+        highlight_event_id: int | None = None,
+        candidate_event_ids: list[int] | None = None,
+    ) -> None:
+        qdate = self._to_qdate(date_value)
+        self.highlighted_event_id = highlight_event_id
+        self.highlighted_date = qdate
+        self.candidate_event_ids = candidate_event_ids or []
+        if highlight_event_id is not None:
+            self.selected_event_id = highlight_event_id
+        elif self.candidate_event_ids:
+            self.selected_event_id = self.candidate_event_ids[0]
+        self.calendar.setSelectedDate(qdate)
+        self.refresh()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._scroll_to_event_or_workday(self.selected_event_id)
+        if highlight_event_id is not None or self.candidate_event_ids:
+            self.highlight_timer.start(6500)
+
+    def show_event(self, event_id: int, event_date=None) -> None:
+        if event_date is None:
+            event = self.event_service.get_event(event_id)
+            if event is None:
+                return
+            event_date = event.start_at.date()
+        self.show_date(event_date, highlight_event_id=event_id)
+
+    def open_event_detail(self, event_id: int) -> bool:
+        event = self.event_service.get_event(event_id)
+        if event is None:
+            return False
+
+        self.selected_event_id = event.id
+        self.show_date(event.start_at.date(), highlight_event_id=event.id)
+        end_at = event.end_at or event.start_at + timedelta(hours=1)
+        self.detail_title_label.setText(event.title)
+        self.detail_time_label.setText(
+            f"{event.start_at.strftime('%Y-%m-%d %H:%M')} - {end_at.strftime('%H:%M')}"
+        )
+        self.detail_reminder_label.setText(f"提前 {event.reminder_minutes} 分钟")
+        self.detail_notes.setPlainText(event.notes or "无备注")
+        self.detail_panel.show()
+        return True
+
+    def close_event_detail(self) -> bool:
+        was_visible = self.detail_panel.isVisible()
+        self.detail_panel.hide()
+        return was_visible
+
+    def is_detail_open(self) -> bool:
+        return self.detail_panel.isVisible()
+
+    def current_date(self):
+        return self.calendar.selectedDate().toPython()
+
+    def current_event_ids(self) -> list[int]:
+        return [event.id for event in self.timeline.events]
+
+    def selected_event(self) -> CalendarEvent | None:
+        return self._selected_event()
+
     def refresh(self) -> None:
         self._highlight_visible_month_events()
         self._refresh_selected_date_events()
+
+    def highlight_change(
+        self,
+        event_id: int | None,
+        event_date,
+        action: str | None = None,
+        candidate_event_ids: list[int] | None = None,
+    ) -> None:
+        if event_date is None:
+            return
+
+        self.highlighted_event_id = event_id if action != "delete" else None
+        self.highlighted_date = QDate(event_date.year, event_date.month, event_date.day)
+        self.candidate_event_ids = candidate_event_ids or []
+        if action != "delete" and event_id is not None:
+            self.selected_event_id = event_id
+        elif self.candidate_event_ids:
+            self.selected_event_id = self.candidate_event_ids[0]
+        self.calendar.setSelectedDate(self.highlighted_date)
+        self.refresh()
+        self._scroll_to_event_or_workday(event_id or self.selected_event_id)
+        self.highlight_timer.start(6500)
 
     def _select_today(self) -> None:
         self.calendar.setSelectedDate(QDate.currentDate())
@@ -156,18 +533,14 @@ class CalendarDialog(QDialog):
 
         self.date_title.setText(selected.toString("yyyy年M月d日 dddd"))
         self.event_count.setText(f"{len(events)} 个日程")
-        self.event_list.clear()
-
-        if not events:
-            item = QListWidgetItem("当天没有日程")
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.event_list.addItem(item)
-            return
-
-        for event in events:
-            item = QListWidgetItem(self._format_event(event))
-            item.setData(Qt.ItemDataRole.UserRole, event.id)
-            self.event_list.addItem(item)
+        self.timeline.set_events(
+            events,
+            self.selected_event_id,
+            self.highlighted_event_id,
+            self.candidate_event_ids,
+        )
+        if events:
+            self._scroll_to_event_or_workday(self.selected_event_id or self.highlighted_event_id)
 
     def _add_event(self) -> None:
         selected = self.calendar.selectedDate().toPython()
@@ -177,19 +550,19 @@ class CalendarDialog(QDialog):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        title, start_at, reminder_minutes, notes = dialog.values()
+        title, start_at, end_at, reminder_minutes, notes = dialog.values()
         try:
-            self.event_service.create_event(
+            event = self.event_service.create_event(
                 title=title,
                 start_at=start_at,
+                end_at=end_at,
                 reminder_minutes=reminder_minutes,
                 notes=notes,
             )
         except ValueError as exc:
             QMessageBox.warning(self, "无法新增", str(exc))
             return
-        self.calendar.setSelectedDate(QDate(start_at.year, start_at.month, start_at.day))
-        self.refresh()
+        self.highlight_change(event.id, event.start_at.date(), "create")
 
     def _edit_selected_event(self) -> None:
         event = self._selected_event()
@@ -201,12 +574,13 @@ class CalendarDialog(QDialog):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        title, start_at, reminder_minutes, notes = dialog.values()
+        title, start_at, end_at, reminder_minutes, notes = dialog.values()
         try:
             updated = self.event_service.update_event(
                 event_id=event.id,
                 title=title,
                 start_at=start_at,
+                end_at=end_at,
                 reminder_minutes=reminder_minutes,
                 notes=notes,
             )
@@ -217,8 +591,7 @@ class CalendarDialog(QDialog):
             QMessageBox.warning(self, "无法保存", "该日程已经不存在。")
             return
 
-        self.calendar.setSelectedDate(QDate(start_at.year, start_at.month, start_at.day))
-        self.refresh()
+        self.highlight_change(updated.id, updated.start_at.date(), "update")
 
     def _delete_selected_event(self) -> None:
         event = self._selected_event()
@@ -236,17 +609,19 @@ class CalendarDialog(QDialog):
         if confirmed != QMessageBox.StandardButton.Yes:
             return
 
+        event_date = event.start_at.date()
         self.event_service.delete_event(event.id)
-        self.refresh()
+        if self.selected_event_id == event.id:
+            self.selected_event_id = None
+        self.highlight_change(None, event_date, "delete")
 
     def _selected_event(self) -> CalendarEvent | None:
-        item = self.event_list.currentItem()
-        if item is None:
+        if self.selected_event_id is None:
             return None
-        event_id = item.data(Qt.ItemDataRole.UserRole)
-        if event_id is None:
-            return None
-        return self.event_service.get_event(int(event_id))
+        return self.event_service.get_event(self.selected_event_id)
+
+    def _select_event(self, event_id: int) -> None:
+        self.selected_event_id = event_id
 
     def _highlight_visible_month_events(self) -> None:
         self.calendar.setDateTextFormat(QDate(), QTextCharFormat())
@@ -268,6 +643,13 @@ class CalendarDialog(QDialog):
             fmt.setBackground(QBrush(QColor("#ffe3ee")))
             self.calendar.setDateTextFormat(qdate, fmt)
 
+        if self.highlighted_date is not None:
+            highlight_fmt = QTextCharFormat(self.calendar.dateTextFormat(self.highlighted_date))
+            highlight_fmt.setFontWeight(QFont.Weight.Bold)
+            highlight_fmt.setForeground(QBrush(QColor("#ffffff")))
+            highlight_fmt.setBackground(QBrush(QColor("#ef7fa8")))
+            self.calendar.setDateTextFormat(self.highlighted_date, highlight_fmt)
+
         today_fmt = QTextCharFormat(self.calendar.dateTextFormat(today))
         today_fmt.setFontWeight(QFont.Weight.Bold)
         today_fmt.setForeground(QBrush(QColor("#0f766e")))
@@ -275,9 +657,31 @@ class CalendarDialog(QDialog):
 
     def _format_event(self, event: CalendarEvent) -> str:
         lines = [
-            f"#{event.id}  {event.start_at.strftime('%H:%M')}  {event.title}",
+            f"#{event.id}  {event.start_at.strftime('%H:%M')}-{(event.end_at or event.start_at + timedelta(hours=1)).strftime('%H:%M')}  {event.title}",
             f"提醒：提前 {event.reminder_minutes} 分钟",
         ]
         if event.notes:
             lines.append(event.notes)
         return "\n".join(lines)
+
+    def _scroll_to_event_or_workday(self, event_id: int | None) -> None:
+        QTimer.singleShot(0, lambda: self._apply_timeline_scroll(event_id))
+
+    def _apply_timeline_scroll(self, event_id: int | None) -> None:
+        events_by_id = {event.id: event for event in self.timeline.events}
+        event = events_by_id.get(event_id) if event_id is not None else None
+        minute = event.start_at.hour * 60 + event.start_at.minute if event else 8 * 60
+        target = int(self.timeline._y_for_minute(minute) - 80)
+        bar = self.timeline_scroll.verticalScrollBar()
+        bar.setValue(max(0, min(target, bar.maximum())))
+
+    def _clear_recent_highlight(self) -> None:
+        self.highlighted_event_id = None
+        self.highlighted_date = None
+        self.candidate_event_ids = []
+        self.refresh()
+
+    def _to_qdate(self, value) -> QDate:
+        if isinstance(value, QDate):
+            return value
+        return QDate(value.year, value.month, value.day)

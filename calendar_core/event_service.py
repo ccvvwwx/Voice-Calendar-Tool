@@ -22,6 +22,8 @@ class EventService:
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("事件标题不能为空")
+        if end_at is not None and end_at <= start_at:
+            raise ValueError("结束时间需要晚于开始时间")
 
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -68,6 +70,8 @@ class EventService:
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("事件标题不能为空")
+        if end_at is not None and end_at <= start_at:
+            raise ValueError("结束时间需要晚于开始时间")
 
         with self.database.connect() as connection:
             cursor = connection.execute(

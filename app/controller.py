@@ -12,6 +12,7 @@ from app.tray import TrayController
 from calendar_core.event_service import EventService
 from calendar_core.reminder_service import ReminderService
 from voice.agent import VoiceAgent
+from voice.calendar_tool import CalendarToolResult, CalendarToolService
 from voice.qwen_realtime import QwenRealtimeVoiceClient
 
 
@@ -31,7 +32,9 @@ class AppController(QObject):
         self.event_service = event_service
         self.reminder_service = reminder_service
         self.voice_agent = voice_agent
+        self.calendar_tool = CalendarToolService(event_service, voice_agent)
         self.qwen_voice_client = qwen_voice_client
+        self.last_candidate_event_ids: list[int] = []
 
         self.pet_window = PetWindow(root_dir / "assets" / "pet.png")
         self.tray = TrayController(self.pet_window)
@@ -140,19 +143,70 @@ class AppController(QObject):
 
         command = str(payload.get("command") or "").strip()
         command = self._strip_voice_triggers(command)
-        if not command:
-            self.qwen_voice_client.submit_tool_result(call_id, "没有收到可执行的日历命令。")
-            return
+        if command:
+            payload["command"] = command
+        payload["context"] = self._calendar_context()
 
-        calendar_window_result = self._handle_calendar_window_command(command)
+        calendar_window_result = self._handle_calendar_window_command(payload)
         if calendar_window_result is not None:
             self.qwen_voice_client.submit_tool_result(call_id, calendar_window_result)
             return
 
-        result = self.voice_agent.handle_text(command)
+        result = self.calendar_tool.execute(payload)
+        self._apply_calendar_tool_result(result)
         self.qwen_voice_client.submit_tool_result(call_id, result.message)
 
-    def _handle_calendar_window_command(self, command: str) -> str | None:
+    def _apply_calendar_tool_result(self, result: CalendarToolResult) -> None:
+        if result.candidate_event_ids:
+            self.last_candidate_event_ids = result.candidate_event_ids
+        elif result.action == "query":
+            self.last_candidate_event_ids = []
+
+        if result.close_detail:
+            closed = self.calendar_dialog.close_event_detail()
+            if not closed:
+                result_message = "当前没有打开的日程详情。"
+                self.pet_window.show_message(result_message, 3500)
+            return
+
+        if result.open_detail and result.event_id is not None:
+            self.calendar_dialog.open_event_detail(result.event_id)
+            return
+
+        if result.open_date is not None:
+            self.calendar_dialog.show_date(
+                result.open_date,
+                highlight_event_id=result.event_id if result.action != "delete" else None,
+                candidate_event_ids=result.candidate_event_ids,
+            )
+            return
+
+        if result.event_date is not None:
+            self.calendar_dialog.highlight_change(
+                result.event_id,
+                result.event_date,
+                result.action,
+                result.candidate_event_ids,
+            )
+            if self.calendar_dialog.isVisible():
+                self.calendar_dialog.raise_()
+
+    def _calendar_context(self) -> dict:
+        context: dict = {
+            "candidate_event_ids": self.last_candidate_event_ids,
+        }
+        if self.calendar_dialog.isVisible():
+            context["current_date"] = self.calendar_dialog.current_date().isoformat()
+            context["current_event_ids"] = self.calendar_dialog.current_event_ids()
+            selected_event = self.calendar_dialog.selected_event()
+            if selected_event is not None:
+                context["selected_event_id"] = selected_event.id
+            context["detail_open"] = self.calendar_dialog.is_detail_open()
+        return context
+
+    def _handle_calendar_window_command(self, payload: dict) -> str | None:
+        action = str(payload.get("action") or "").strip().lower()
+        command = str(payload.get("command") or "").strip()
         normalized = "".join(char for char in command if char.isalnum())
         open_phrases = (
             "打开日历",
@@ -175,11 +229,15 @@ class AppController(QObject):
             "隐藏日程表",
         )
 
-        if any(phrase in normalized for phrase in open_phrases):
-            self.show_calendar()
+        date_value = self.calendar_tool.target_date(payload)
+        if action in {"open", "show"} or any(phrase in normalized for phrase in open_phrases):
+            if date_value is not None:
+                self.calendar_dialog.show_date(date_value)
+            else:
+                self.show_calendar()
             return "已打开日历窗口。"
 
-        if any(phrase in normalized for phrase in close_phrases):
+        if action in {"close", "hide"} or any(phrase in normalized for phrase in close_phrases):
             self.calendar_dialog.hide()
             return "已关闭日历窗口。"
 

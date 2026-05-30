@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import QDateTime
 from PySide6.QtWidgets import (
@@ -36,6 +36,11 @@ class EventEditorDialog(QDialog):
         self.start_input = QDateTimeEdit(self)
         self.start_input.setCalendarPopup(True)
         self.start_input.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.start_input.dateTimeChanged.connect(self._keep_end_after_start)
+
+        self.end_input = QDateTimeEdit(self)
+        self.end_input.setCalendarPopup(True)
+        self.end_input.setDisplayFormat("yyyy-MM-dd HH:mm")
 
         self.reminder_input = QSpinBox(self)
         self.reminder_input.setRange(0, 10080)
@@ -47,6 +52,7 @@ class EventEditorDialog(QDialog):
         form = QFormLayout()
         form.addRow("标题", self.title_input)
         form.addRow("开始时间", self.start_input)
+        form.addRow("结束时间", self.end_input)
         form.addRow("提前提醒", self.reminder_input)
         form.addRow("备注", self.notes_input)
 
@@ -63,10 +69,11 @@ class EventEditorDialog(QDialog):
 
         self._load_values(event, default_start_at)
 
-    def values(self) -> tuple[str, datetime, int, str]:
+    def values(self) -> tuple[str, datetime, datetime, int, str]:
         return (
             self.title_input.text().strip(),
             self.start_input.dateTime().toPython(),
+            self.end_input.dateTime().toPython(),
             self.reminder_input.value(),
             self.notes_input.toPlainText().strip(),
         )
@@ -79,12 +86,14 @@ class EventEditorDialog(QDialog):
         if event:
             self.title_input.setText(event.title)
             self.start_input.setDateTime(QDateTime(event.start_at))
+            self.end_input.setDateTime(QDateTime(event.end_at or event.start_at + timedelta(hours=1)))
             self.reminder_input.setValue(event.reminder_minutes)
             self.notes_input.setPlainText(event.notes)
             return
 
         start_at = default_start_at or datetime.now().replace(second=0, microsecond=0)
         self.start_input.setDateTime(QDateTime(start_at))
+        self.end_input.setDateTime(QDateTime(start_at + timedelta(hours=1)))
         self.reminder_input.setValue(10)
 
     def _accept_if_valid(self) -> None:
@@ -92,4 +101,13 @@ class EventEditorDialog(QDialog):
             QMessageBox.warning(self, "缺少标题", "请输入日程标题。")
             self.title_input.setFocus()
             return
+        if self.end_input.dateTime().toPython() <= self.start_input.dateTime().toPython():
+            QMessageBox.warning(self, "时间不正确", "结束时间需要晚于开始时间。")
+            self.end_input.setFocus()
+            return
         self.accept()
+
+    def _keep_end_after_start(self, *_args) -> None:
+        start_at = self.start_input.dateTime().toPython()
+        if self.end_input.dateTime().toPython() <= start_at:
+            self.end_input.setDateTime(QDateTime(start_at + timedelta(hours=1)))
