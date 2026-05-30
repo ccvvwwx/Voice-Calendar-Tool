@@ -58,6 +58,26 @@ class EventService:
             cursor = connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
             return cursor.rowcount > 0
 
+    def delete_events(self, event_ids: list[int]) -> list[int]:
+        unique_ids = list(dict.fromkeys(event_ids))
+        if not unique_ids:
+            return []
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                f"SELECT id FROM events WHERE id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            existing_ids = [int(row["id"]) for row in rows]
+            if existing_ids:
+                delete_placeholders = ",".join("?" for _ in existing_ids)
+                connection.execute(
+                    f"DELETE FROM events WHERE id IN ({delete_placeholders})",
+                    existing_ids,
+                )
+        return existing_ids
+
     def update_event(
         self,
         event_id: int,

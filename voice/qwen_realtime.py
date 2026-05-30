@@ -7,7 +7,7 @@ import struct
 import sys
 import time
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,6 +18,7 @@ from PySide6.QtNetwork import QAbstractSocket, QNetworkRequest
 from PySide6.QtWebSockets import QWebSocket
 
 from voice.env import load_dotenv
+from voice.speaker_audio_gate import SpeakerAudioGate, SpeakerAudioGateConfig
 from voice.speaker_verification import SpeakerVerificationService
 
 
@@ -30,6 +31,10 @@ class QwenRealtimeConfig:
     sleep_phrase: str = "回答完毕"
     silence_duration_ms: int = 900
     vad_threshold: float = 0.5
+    turn_detection_type: str = "semantic_vad"
+    speaker_filter_enabled: bool = True
+    speaker_filter_threshold: float | None = None
+    speaker_filter_window_ms: int = 1200
 
 
 class QwenRealtimeVoiceClient(QObject):
@@ -38,6 +43,7 @@ class QwenRealtimeVoiceClient(QObject):
     transcript_completed = Signal(str)
     assistant_delta = Signal(str)
     assistant_completed = Signal(str)
+    assistant_audio_finished = Signal()
     wake_state_changed = Signal(bool)
     tool_call_requested = Signal(str, str, str)
     voice_stop_requested = Signal()
@@ -69,10 +75,15 @@ class QwenRealtimeVoiceClient(QObject):
         self.current_transcript = ""
         self.current_assistant_text = ""
         self.handled_tool_call_ids: set[str] = set()
+        self.response_audio_started = False
+        self.response_done = False
+        self.input_suppressed_until = 0.0
         self.recent_input_pcm = bytearray()
         self.max_recent_input_bytes = 16000 * 2 * 4
         self.voice_stop_requested_by_speech = False
         self.last_wake_rejected_at = 0.0
+        self.voice_override: str | None = None
+        self.speaker_audio_gate = SpeakerAudioGate(speaker_verification)
 
         self.websocket.connected.connect(self._handle_connected)
         self.websocket.disconnected.connect(self._handle_disconnected)
@@ -109,6 +120,7 @@ class QwenRealtimeVoiceClient(QObject):
     def stop(self) -> None:
         self._stop_audio()
         self._stop_output_audio()
+        self.speaker_audio_gate.reset()
         if self.websocket.state() != QAbstractSocket.SocketState.UnconnectedState:
             self.websocket.close()
         self.connected = False
@@ -119,6 +131,25 @@ class QwenRealtimeVoiceClient(QObject):
         self.wake_state_changed.emit(False)
         self.status_changed.emit("语音会话已停止。")
 
+    def refresh_speaker_filter(self) -> None:
+        config = getattr(self, "config", None)
+        if config is None:
+            self.speaker_audio_gate.reset()
+            return
+        self.speaker_audio_gate.configure(self._speaker_audio_gate_config(config))
+
+    def set_voice(self, voice: str | None) -> None:
+        normalized_voice = str(voice or "").strip() or None
+        self.voice_override = normalized_voice
+
+        config = getattr(self, "config", None)
+        if config is None or normalized_voice is None or config.voice == normalized_voice:
+            return
+
+        self.config = replace(config, voice=normalized_voice)
+        if self.connected:
+            self._send_session_update()
+
     def _load_config(self) -> QwenRealtimeConfig | None:
         load_dotenv(self.root_dir / ".env")
         load_dotenv(self.root_dir / "qwen-omni-realtime-web-demo" / ".env")
@@ -128,13 +159,21 @@ class QwenRealtimeVoiceClient(QObject):
             return None
 
         model = os.environ.get("QWEN_REALTIME_MODEL", "qwen3.5-omni-plus-realtime").strip()
-        voice = os.environ.get("QWEN_OMNI_VOICE", "Tina").strip()
+        voice = self.voice_override or os.environ.get("QWEN_OMNI_VOICE", "Tina").strip()
         return QwenRealtimeConfig(
             api_key=api_key,
             model=model,
             voice=voice,
             wake_phrase=os.environ.get("QWEN_WAKE_PHRASE", "小红小红").strip(),
             sleep_phrase=os.environ.get("QWEN_SLEEP_PHRASE", "回答完毕").strip(),
+            turn_detection_type=self._env_choice(
+                "QWEN_TURN_DETECTION",
+                "semantic_vad",
+                {"server_vad", "semantic_vad"},
+            ),
+            speaker_filter_enabled=self._env_bool("QWEN_SPEAKER_FILTER", True),
+            speaker_filter_threshold=self._env_float("QWEN_SPEAKER_FILTER_THRESHOLD"),
+            speaker_filter_window_ms=self._env_int("QWEN_SPEAKER_FILTER_WINDOW_MS", 1200),
         )
 
     def _handle_connected(self) -> None:
@@ -168,6 +207,11 @@ class QwenRealtimeVoiceClient(QObject):
                 "如果用户说三点半、九点零五、一刻等，也要换算到分钟。"
                 "删除、修改或查询具体日程时，如果用户没有说编号，要在 target 中写入 date、time_hint 和 query，"
                 "query 用于匹配标题或备注，例如“团队晨会”“和小王的会”“刚刚添加的那个”。"
+                "用户要求删除多个、全部、所有、这些日程时，必须一次性调用 delete，设置 delete_all_matches=true；"
+                "如果已知多个编号，填写 event_ids，不要只删除第一个再追问。"
+                "如果你刚刚询问是否继续删除剩余日程，用户回答“是的/确认/继续”，必须调用工具删除剩余候选，不能只口头回应。"
+                "查询一段时间内所有安排时，不要把“有什么”“有哪些”“安排”“日程”等泛化口语填进 query；"
+                "用户问“有什么会议安排”“有没有会议”时，query 只填“会议”，不要填完整问句。"
                 "用户问“今天有什么日程”“有哪些安排”时 action 用 query，只列出并打开对应日期；"
                 "用户说“看第二个”“定位下午三点那个”时 action 用 select；"
                 "用户说“查看这个日程”“打开需求评审详情”“看看下午三点那个会”时 action 用 detail；"
@@ -176,7 +220,7 @@ class QwenRealtimeVoiceClient(QObject):
                 "如果用户只是闲聊或问你能做什么，可以直接用中文语音回复。"
             ),
             "turn_detection": {
-                "type": "server_vad",
+                "type": self.config.turn_detection_type,
                 "threshold": self.config.vad_threshold,
                 "prefix_padding_ms": 300,
                 "silence_duration_ms": self.config.silence_duration_ms,
@@ -207,6 +251,15 @@ class QwenRealtimeVoiceClient(QObject):
                             "event_id": {
                                 "type": "integer",
                                 "description": "用户明确说出的日程编号，例如“删除 3”中的 3。没有编号时不要编造。",
+                            },
+                            "event_ids": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "description": "用户明确要求批量操作多个编号时填写，例如“删除 2、3、5”。",
+                            },
+                            "delete_all_matches": {
+                                "type": "boolean",
+                                "description": "仅删除使用。用户说删除多个、全部、所有、这些匹配日程时设为 true，一次删除所有匹配项。",
                             },
                             "title": {
                                 "type": "string",
@@ -249,6 +302,11 @@ class QwenRealtimeVoiceClient(QObject):
                                 "description": "修改、删除、查询时用于定位目标日程的条件。没有 event_id 时必须尽量填写。",
                                 "properties": {
                                     "event_id": {"type": "integer"},
+                                    "event_ids": {
+                                        "type": "array",
+                                        "items": {"type": "integer"},
+                                    },
+                                    "delete_all_matches": {"type": "boolean"},
                                     "date": {
                                         "type": "string",
                                         "description": "目标日期，格式 YYYY-MM-DD。",
@@ -347,6 +405,7 @@ class QwenRealtimeVoiceClient(QObject):
             self.audio_source.deleteLater()
             self.audio_source = None
         self.audio_format = None
+        self.speaker_audio_gate.reset()
 
     def _send_audio_chunk(self) -> None:
         if not self.connected or self.audio_io is None or self.audio_format is None:
@@ -356,8 +415,16 @@ class QwenRealtimeVoiceClient(QObject):
         if not chunk:
             return
         pcm = self._to_qwen_pcm(chunk, self.audio_format)
+        if self._should_suppress_input_audio():
+            self.speaker_audio_gate.reset()
+            return
+
         self._cache_recent_input_audio(pcm)
 
+        for gated_pcm in self.speaker_audio_gate.process(pcm, awake=self.awake):
+            self._send_input_audio(gated_pcm)
+
+    def _send_input_audio(self, pcm: bytes) -> None:
         self._send_event(
             {
                 "event_id": f"event_audio_{int(time.time() * 1000)}",
@@ -373,13 +440,19 @@ class QwenRealtimeVoiceClient(QObject):
             return
 
         event_type = event.get("type", "")
+        if self._should_ignore_input_event(event_type):
+            return
+
         if event_type == "session.updated":
             self.handled_tool_call_ids.clear()
+            self.refresh_speaker_filter()
             self._start_output_audio()
             self._start_audio()
         elif event_type == "input_audio_buffer.speech_started":
             self.current_transcript = ""
             self.current_assistant_text = ""
+            self.response_audio_started = False
+            self.response_done = False
             if self.awake:
                 self.status_changed.emit("检测到你在说话...")
         elif event_type == "input_audio_buffer.speech_stopped":
@@ -420,6 +493,7 @@ class QwenRealtimeVoiceClient(QObject):
         elif event_type == "response.audio.delta":
             audio = event.get("delta") or event.get("audio") or ""
             if audio and self.awake:
+                self.response_audio_started = True
                 self._play_output_audio(base64.b64decode(audio))
         elif event_type == "response.function_call_arguments.done":
             if self.awake:
@@ -428,8 +502,10 @@ class QwenRealtimeVoiceClient(QObject):
             if self.awake:
                 self._handle_output_item(event)
         elif event_type == "response.done":
+            self.response_done = True
             if self.awake and self.current_assistant_text:
                 self.assistant_completed.emit(self.current_assistant_text)
+            self._maybe_emit_assistant_audio_finished()
         elif event_type in {"error", "response.failed"}:
             self.error_occurred.emit(event.get("message") or json.dumps(event, ensure_ascii=False))
 
@@ -467,6 +543,7 @@ class QwenRealtimeVoiceClient(QObject):
             if self.awake:
                 self.awake = False
                 self.current_assistant_text = ""
+                self.speaker_audio_gate.reset()
                 self._stop_output_audio()
                 self._start_output_audio()
                 self.wake_state_changed.emit(False)
@@ -486,6 +563,7 @@ class QwenRealtimeVoiceClient(QObject):
                     return True
                 self.awake = True
                 self.current_assistant_text = ""
+                self.speaker_audio_gate.reset()
                 self.wake_state_changed.emit(True)
                 self.status_changed.emit(f"{verification.message}我在，请说。")
                 return True
@@ -496,7 +574,12 @@ class QwenRealtimeVoiceClient(QObject):
             from voice.speaker_verification import SpeakerVerificationResult
 
             return SpeakerVerificationResult(True, 1.0, 0.0, "未启用声纹验证。")
-        return self.speaker_verification.verify_wake_audio(bytes(self.recent_input_pcm))
+        config = getattr(self, "config", None)
+        threshold = getattr(config, "speaker_filter_threshold", None)
+        return self.speaker_verification.verify_wake_audio(
+            bytes(self.recent_input_pcm),
+            threshold=threshold,
+        )
 
     def _contains_wake_phrase(self, text: str) -> bool:
         return self._normalize_trigger_text(self.config.wake_phrase) in text
@@ -550,6 +633,41 @@ class QwenRealtimeVoiceClient(QObject):
 
     def _normalize_trigger_text(self, text: str) -> str:
         return "".join(char for char in text if char.isalnum())
+
+    def _env_bool(self, name: str, default: bool) -> bool:
+        value = os.environ.get(name)
+        if value is None:
+            return default
+        return value.strip().lower() not in {"0", "false", "no", "off", "关闭"}
+
+    def _env_float(self, name: str) -> float | None:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            return None
+
+    def _env_int(self, name: str, default: int) -> int:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            return default
+        try:
+            return int(value)
+        except ValueError:
+            return default
+
+    def _env_choice(self, name: str, default: str, choices: set[str]) -> str:
+        value = os.environ.get(name, "").strip().lower()
+        return value if value in choices else default
+
+    def _speaker_audio_gate_config(self, config: QwenRealtimeConfig) -> SpeakerAudioGateConfig:
+        return SpeakerAudioGateConfig(
+            enabled=config.speaker_filter_enabled,
+            threshold=config.speaker_filter_threshold,
+            window_ms=config.speaker_filter_window_ms,
+        )
 
     def _cache_recent_input_audio(self, pcm: bytes) -> None:
         self.recent_input_pcm.extend(pcm)
@@ -621,12 +739,16 @@ class QwenRealtimeVoiceClient(QObject):
         self.output_audio_format = None
         self.output_audio_buffer.clear()
         self.output_audio_timer.stop()
+        self.response_audio_started = False
+        self.response_done = False
+        self.input_suppressed_until = 0.0
 
     def _play_output_audio(self, audio: bytes) -> None:
         if self.output_audio_io is None:
             self._start_output_audio()
         if self.output_audio_io is not None:
             self.output_audio_buffer.extend(self._to_output_device_audio(audio))
+            self.input_suppressed_until = time.monotonic() + 0.8
             if not self.output_audio_timer.isActive():
                 self.output_audio_timer.start()
 
@@ -636,8 +758,9 @@ class QwenRealtimeVoiceClient(QObject):
             or self.output_audio_sink is None
             or not self.output_audio_buffer
         ):
-            if not self.output_audio_buffer:
+            if not self.output_audio_buffer and not self._waiting_for_output_device_to_drain():
                 self.output_audio_timer.stop()
+            self._maybe_emit_assistant_audio_finished()
             return
 
         bytes_free = self.output_audio_sink.bytesFree()
@@ -650,7 +773,51 @@ class QwenRealtimeVoiceClient(QObject):
             del self.output_audio_buffer[:written]
 
         if not self.output_audio_buffer:
-            self.output_audio_timer.stop()
+            self._maybe_emit_assistant_audio_finished()
+            if not self._waiting_for_output_device_to_drain():
+                self.output_audio_timer.stop()
+
+    def _maybe_emit_assistant_audio_finished(self) -> None:
+        if not self.response_done:
+            return
+        if self.response_audio_started and (
+            self.output_audio_buffer or self._waiting_for_output_device_to_drain()
+        ):
+            if not self.output_audio_timer.isActive():
+                self.output_audio_timer.start()
+            return
+
+        self.response_done = False
+        self.response_audio_started = False
+        self.input_suppressed_until = time.monotonic() + 0.8
+        self.assistant_audio_finished.emit()
+
+    def _should_suppress_input_audio(self) -> bool:
+        if time.monotonic() < self.input_suppressed_until:
+            return True
+        return self.response_audio_started and (
+            not self.response_done
+            or bool(self.output_audio_buffer)
+            or self._waiting_for_output_device_to_drain()
+        )
+
+    def _should_ignore_input_event(self, event_type: str) -> bool:
+        if not self._should_suppress_input_audio():
+            return False
+        return event_type in {
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "conversation.item.input_audio_transcription.delta",
+            "conversation.item.input_audio_transcription.completed",
+        }
+
+    def _waiting_for_output_device_to_drain(self) -> bool:
+        if self.output_audio_sink is None:
+            return False
+        buffer_size = self.output_audio_sink.bufferSize()
+        if buffer_size <= 0:
+            return False
+        return self.output_audio_sink.bytesFree() < buffer_size - 1024
 
     def _to_qwen_pcm(self, chunk: bytes, audio_format: QAudioFormat) -> bytes:
         if (

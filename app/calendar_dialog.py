@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.event_editor_dialog import EventEditorDialog
+from app.theme import AppTheme, get_theme
 from calendar_core.event_service import EventService
 from calendar_core.models import CalendarEvent
 
@@ -42,6 +43,7 @@ class DayTimelineWidget(QWidget):
         self.highlighted_event_id: int | None = None
         self.candidate_event_ids: set[int] = set()
         self._event_rects: dict[int, QRectF] = {}
+        self._theme = get_theme(None)
         self.setMinimumHeight(self.TOP_PADDING * 2 + self.HOUR_HEIGHT * 24)
         self.setMinimumWidth(300)
         self.setMouseTracking(True)
@@ -62,13 +64,17 @@ class DayTimelineWidget(QWidget):
         self.candidate_event_ids = set(candidate_event_ids or [])
         self.update()
 
+    def set_theme(self, theme: AppTheme) -> None:
+        self._theme = theme
+        self.update()
+
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         self._event_rects.clear()
         self._draw_grid(painter)
         if not self.events:
-            painter.setPen(QColor("#8a5a6d"))
+            painter.setPen(QColor(self._theme.muted))
             painter.drawText(
                 QRectF(self.LEFT_GUTTER + 12, self._y_for_minute(8 * 60), self.width() - self.LEFT_GUTTER - 24, 32),
                 Qt.AlignmentFlag.AlignCenter,
@@ -95,10 +101,10 @@ class DayTimelineWidget(QWidget):
             self.update()
 
     def _draw_grid(self, painter: QPainter) -> None:
-        painter.fillRect(self.rect(), QColor("#fff8fb"))
+        painter.fillRect(self.rect(), QColor(self._theme.background))
         timeline_left = self.LEFT_GUTTER
         timeline_right = self.width() - self.RIGHT_PADDING
-        painter.setPen(QPen(QColor("#f3bfd2"), 1))
+        painter.setPen(QPen(QColor(self._theme.border), 1))
         painter.drawLine(
             QPointF(timeline_left, self.TOP_PADDING),
             QPointF(timeline_left, self._y_for_minute(1440)),
@@ -106,11 +112,11 @@ class DayTimelineWidget(QWidget):
 
         for hour in range(25):
             y = self._y_for_minute(hour * 60)
-            color = QColor("#edb2ca") if hour % 3 == 0 else QColor("#f7d9e6")
+            color = QColor(self._theme.border if hour % 3 == 0 else self._theme.surface_alt)
             painter.setPen(QPen(color, 1))
             painter.drawLine(QPointF(timeline_left, y), QPointF(timeline_right, y))
             if hour < 24:
-                painter.setPen(QColor("#8a5a6d"))
+                painter.setPen(QColor(self._theme.muted))
                 painter.drawText(8, int(y) + 4, 42, 18, Qt.AlignmentFlag.AlignRight, f"{hour:02d}:00")
 
     def _draw_events(self, painter: QPainter) -> None:
@@ -130,21 +136,21 @@ class DayTimelineWidget(QWidget):
             is_highlighted = event.id == self.highlighted_event_id
             is_selected = event.id == self.selected_event_id
             is_candidate = event.id in self.candidate_event_ids
-            fill = QColor("#ffe3ee" if is_highlighted else "#fff0f6")
-            border = QColor("#ef7fa8" if is_highlighted else "#ebb0c7")
+            fill = QColor(self._theme.event_highlight if is_highlighted else self._theme.event_fill)
+            border = QColor(self._theme.border_strong if is_highlighted else self._theme.border)
             if is_candidate:
-                fill = QColor("#ffeaf2")
-                border = QColor("#e56c99")
+                fill = QColor(self._theme.surface_alt)
+                border = QColor(self._theme.primary_hover)
             if is_selected:
-                fill = QColor("#ffd2e3")
-                border = QColor("#d64f86")
+                fill = QColor(self._theme.event_selected)
+                border = QColor(self._theme.primary_dark)
 
             painter.setPen(QPen(border, 2 if is_highlighted or is_selected or is_candidate else 1))
             painter.setBrush(fill)
             painter.drawRoundedRect(rect, 7, 7)
 
             title_rect = rect.adjusted(8, 6, -8, -24)
-            painter.setPen(QColor("#4f3340"))
+            painter.setPen(QColor(self._theme.text))
             font = self.font()
             font.setBold(True)
             painter.setFont(font)
@@ -153,7 +159,7 @@ class DayTimelineWidget(QWidget):
             font.setBold(False)
             font.setPointSize(max(8, font.pointSize() - 1))
             painter.setFont(font)
-            painter.setPen(QColor("#8a5a6d"))
+            painter.setPen(QColor(self._theme.muted))
             time_text = f"{event.start_at.strftime('%H:%M')} - {self._display_end_at(event).strftime('%H:%M')}"
             painter.drawText(rect.adjusted(8, height - 22, -8, -4), Qt.AlignmentFlag.AlignLeft, time_text)
 
@@ -220,6 +226,7 @@ class CalendarDialog(QDialog):
         self.highlighted_date: QDate | None = None
         self.candidate_event_ids: list[int] = []
         self.detail_event_id: int | None = None
+        self._theme = get_theme(None)
         self.setWindowTitle("日历")
         self.resize(760, 500)
 
@@ -343,88 +350,97 @@ class CalendarDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.addWidget(splitter)
 
+        self._apply_theme()
+        self.refresh()
+
+    def set_theme(self, theme: AppTheme) -> None:
+        self._theme = theme
+        self.timeline.set_theme(theme)
+        self._apply_theme()
+        self.refresh()
+
+    def _apply_theme(self) -> None:
         self.setStyleSheet(
-            """
-            QDialog {
-                background: #fff8fb;
-            }
-            QCalendarWidget QWidget {
-                alternate-background-color: #fff0f6;
-            }
-            QCalendarWidget QToolButton {
-                color: #4f3340;
+            f"""
+            QDialog {{
+                background: {self._theme.background};
+            }}
+            QCalendarWidget QWidget {{
+                alternate-background-color: {self._theme.surface};
+            }}
+            QCalendarWidget QToolButton {{
+                color: {self._theme.text};
                 font-weight: 700;
                 padding: 6px;
-            }
-            QCalendarWidget QAbstractItemView {
-                selection-background-color: #ef7fa8;
+            }}
+            QCalendarWidget QAbstractItemView {{
+                selection-background-color: {self._theme.primary};
                 selection-color: white;
                 font-size: 13px;
-            }
-            QLabel#dateTitle {
-                color: #4f3340;
+            }}
+            QLabel#dateTitle {{
+                color: {self._theme.text};
                 font-size: 18px;
                 font-weight: 700;
-            }
-            QLabel#eventCount {
-                color: #8a5a6d;
+            }}
+            QLabel#eventCount {{
+                color: {self._theme.muted};
                 font-size: 13px;
-            }
-            QLabel#detailHeader {
-                color: #8a5a6d;
+            }}
+            QLabel#detailHeader {{
+                color: {self._theme.muted};
                 font-size: 12px;
                 font-weight: 700;
-            }
-            QLabel#detailTitle {
-                color: #4f3340;
+            }}
+            QLabel#detailTitle {{
+                color: {self._theme.text};
                 font-size: 17px;
                 font-weight: 800;
-            }
-            QLabel#detailMeta {
-                color: #4f3340;
+            }}
+            QLabel#detailMeta {{
+                color: {self._theme.text};
                 font-size: 13px;
                 font-weight: 600;
-            }
-            QFrame#detailPanel {
-                background: rgba(255, 240, 246, 235);
-                border: 1px solid rgba(235, 128, 168, 180);
+            }}
+            QFrame#detailPanel {{
+                background: {self._theme.surface};
+                border: 1px solid {self._theme.border};
                 border-radius: 8px;
-            }
-            QTextEdit#detailNotes {
+            }}
+            QTextEdit#detailNotes {{
                 background: rgba(255, 255, 255, 210);
-                color: #4f3340;
-                border: 1px solid rgba(235, 128, 168, 120);
+                color: {self._theme.text};
+                border: 1px solid {self._theme.border};
                 border-radius: 6px;
                 padding: 6px;
-            }
-            QPushButton#detailCloseButton {
+            }}
+            QPushButton#detailCloseButton {{
                 background: rgba(255, 255, 255, 190);
-                color: #b5165a;
-                border: 1px solid rgba(235, 128, 168, 160);
+                color: {self._theme.primary_dark};
+                border: 1px solid {self._theme.border_strong};
                 border-radius: 6px;
                 padding: 0;
                 font-size: 17px;
                 font-weight: 800;
-            }
-            QScrollArea {
+            }}
+            QScrollArea {{
                 background: rgba(255, 255, 255, 180);
-                border: 1px solid rgba(235, 128, 168, 180);
+                border: 1px solid {self._theme.border};
                 border-radius: 8px;
-            }
-            QPushButton {
-                background: #ef7fa8;
+            }}
+            QPushButton {{
+                background: {self._theme.primary};
                 color: white;
                 border: none;
                 border-radius: 6px;
                 padding: 7px 14px;
                 font-weight: 700;
-            }
-            QPushButton:hover {
-                background: #e56c99;
-            }
+            }}
+            QPushButton:hover {{
+                background: {self._theme.primary_hover};
+            }}
             """
         )
-        self.refresh()
 
     def show_for_today(self) -> None:
         self._select_today()
@@ -659,20 +675,20 @@ class CalendarDialog(QDialog):
             qdate = QDate(event_date.year, event_date.month, event_date.day)
             fmt = QTextCharFormat()
             fmt.setFontWeight(QFont.Weight.Bold)
-            fmt.setForeground(QBrush(QColor("#b5165a")))
-            fmt.setBackground(QBrush(QColor("#ffe3ee")))
+            fmt.setForeground(QBrush(QColor(self._theme.primary_dark)))
+            fmt.setBackground(QBrush(QColor(self._theme.event_highlight)))
             self.calendar.setDateTextFormat(qdate, fmt)
 
         if self.highlighted_date is not None:
             highlight_fmt = QTextCharFormat(self.calendar.dateTextFormat(self.highlighted_date))
             highlight_fmt.setFontWeight(QFont.Weight.Bold)
             highlight_fmt.setForeground(QBrush(QColor("#ffffff")))
-            highlight_fmt.setBackground(QBrush(QColor("#ef7fa8")))
+            highlight_fmt.setBackground(QBrush(QColor(self._theme.primary)))
             self.calendar.setDateTextFormat(self.highlighted_date, highlight_fmt)
 
         today_fmt = QTextCharFormat(self.calendar.dateTextFormat(today))
         today_fmt.setFontWeight(QFont.Weight.Bold)
-        today_fmt.setForeground(QBrush(QColor("#0f766e")))
+        today_fmt.setForeground(QBrush(QColor(self._theme.today)))
         self.calendar.setDateTextFormat(today, today_fmt)
 
     def _format_event(self, event: CalendarEvent) -> str:

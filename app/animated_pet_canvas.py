@@ -6,6 +6,8 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
+from app.theme import AppTheme, get_theme
+
 
 class AnimatedPetCanvas(QWidget):
     PADDING = 34
@@ -14,6 +16,7 @@ class AnimatedPetCanvas(QWidget):
         super().__init__(parent)
         self._pixmap = QPixmap()
         self._status = "idle"
+        self._theme = get_theme(None)
         self._frame = 0
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -30,6 +33,10 @@ class AnimatedPetCanvas(QWidget):
 
     def set_status(self, status: str) -> None:
         self._status = status
+        self.update()
+
+    def set_theme(self, theme: AppTheme) -> None:
+        self._theme = theme
         self.update()
 
     def sizeHint(self) -> QSize:
@@ -99,7 +106,9 @@ class AnimatedPetCanvas(QWidget):
             progress = (t * 0.8 + index / 3) % 1
             radius = max_radius * (0.72 + progress * 0.28)
             alpha = int(90 * (1 - progress))
-            painter.setPen(QPen(QColor(239, 127, 168, alpha), 3))
+            color = QColor(self._theme.primary)
+            color.setAlpha(alpha)
+            painter.setPen(QPen(color, 3))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(center, radius, radius * 0.92)
 
@@ -119,7 +128,9 @@ class AnimatedPetCanvas(QWidget):
             radius = 4 + 2.2 * (0.5 + 0.5 * math.sin(phase))
             alpha = 150 + int(80 * (0.5 + 0.5 * math.sin(phase)))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(239, 127, 168, alpha))
+            color = QColor(self._theme.primary)
+            color.setAlpha(alpha)
+            painter.setBrush(color)
             painter.drawEllipse(QPointF(start_x + index * 18, base_y), radius, radius)
 
     def _draw_speaking_waves(self, painter: QPainter, center: QPointF, t: float) -> None:
@@ -127,7 +138,9 @@ class AnimatedPetCanvas(QWidget):
         for index in range(3):
             radius = 15 + index * 12 + 3 * math.sin(t * 6 + index)
             alpha = 190 - index * 45
-            painter.setPen(QPen(QColor(239, 127, 168, alpha), 4))
+            color = QColor(self._theme.primary)
+            color.setAlpha(alpha)
+            painter.setPen(QPen(color, 4))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             rect = QRectF(origin.x() - radius, origin.y() - radius, radius * 2, radius * 2)
             painter.drawArc(rect, -45 * 16, 90 * 16)
@@ -135,7 +148,9 @@ class AnimatedPetCanvas(QWidget):
     def _draw_reminder_badge(self, painter: QPainter) -> None:
         badge_rect = QRectF(self.width() - 58, 18, 34, 34)
         painter.setPen(QPen(QColor(255, 255, 255, 230), 3))
-        painter.setBrush(QColor(239, 84, 124, 230))
+        color = QColor(self._theme.primary_hover)
+        color.setAlpha(230)
+        painter.setBrush(color)
         painter.drawEllipse(badge_rect)
         painter.setPen(QPen(QColor(255, 255, 255), 3))
         painter.drawLine(

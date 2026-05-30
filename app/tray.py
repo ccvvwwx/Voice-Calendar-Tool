@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
+
+from app.theme import THEMES
 
 
 class TrayController(QObject):
@@ -12,9 +14,11 @@ class TrayController(QObject):
     today_requested = Signal()
     upcoming_requested = Signal()
     speaker_enroll_requested = Signal()
+    speaker_mode_changed = Signal(bool)
+    theme_changed = Signal(str)
     quit_requested = Signal()
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QWidget, theme_id: str) -> None:
         super().__init__(parent)
         self.parent_window = parent
         self.tray = QSystemTrayIcon(parent)
@@ -30,6 +34,21 @@ class TrayController(QObject):
         voice_start_action = QAction("开始语音", parent)
         voice_stop_action = QAction("停止语音", parent)
         speaker_enroll_action = QAction("录入声纹", parent)
+        self.speaker_mode_action = QAction("声纹模式（仅本人）", parent)
+        self.speaker_mode_action.setCheckable(True)
+        self.theme_menu = QMenu("形象替换", parent)
+        self.theme_actions: dict[str, QAction] = {}
+        theme_group = QActionGroup(parent)
+        theme_group.setExclusive(True)
+        for item_id, theme in THEMES.items():
+            action = QAction(theme.label, theme_group)
+            action.setCheckable(True)
+            action.setChecked(item_id == theme_id)
+            action.triggered.connect(
+                lambda _checked=False, selected=item_id: self.theme_changed.emit(selected)
+            )
+            self.theme_actions[item_id] = action
+            self.theme_menu.addAction(action)
         calendar_action = QAction("查看日历", parent)
         today_action = QAction("查看今天", parent)
         upcoming_action = QAction("查看本周", parent)
@@ -39,6 +58,7 @@ class TrayController(QObject):
         voice_start_action.triggered.connect(self.voice_start_requested.emit)
         voice_stop_action.triggered.connect(self.voice_stop_requested.emit)
         speaker_enroll_action.triggered.connect(self.speaker_enroll_requested.emit)
+        self.speaker_mode_action.toggled.connect(self.speaker_mode_changed.emit)
         calendar_action.triggered.connect(self.calendar_requested.emit)
         today_action.triggered.connect(self.today_requested.emit)
         upcoming_action.triggered.connect(self.upcoming_requested.emit)
@@ -49,6 +69,8 @@ class TrayController(QObject):
         menu.addAction(voice_start_action)
         menu.addAction(voice_stop_action)
         menu.addAction(speaker_enroll_action)
+        menu.addAction(self.speaker_mode_action)
+        menu.addMenu(self.theme_menu)
         menu.addSeparator()
         menu.addAction(calendar_action)
         menu.addAction(today_action)
@@ -62,6 +84,18 @@ class TrayController(QObject):
 
     def hide(self) -> None:
         self.tray.hide()
+
+    def set_speaker_mode_enabled(self, enabled: bool) -> None:
+        self.speaker_mode_action.blockSignals(True)
+        self.speaker_mode_action.setChecked(enabled)
+        self.speaker_mode_action.blockSignals(False)
+
+    def set_theme_id(self, theme_id: str) -> None:
+        for item_id, action in self.theme_actions.items():
+            action.blockSignals(True)
+            action.setChecked(item_id == theme_id)
+            action.blockSignals(False)
+        self.tray.setIcon(self.parent_window.windowIcon())
 
     def _handle_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
