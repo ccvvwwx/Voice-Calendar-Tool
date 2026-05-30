@@ -20,6 +20,9 @@ class SpeakerVerificationResult:
 class SpeakerVerificationService:
     PROFILE_VERSION = 1
     SAMPLE_RATE = 16000
+    SAMPLE_WIDTH_BYTES = 2
+    MIN_SEGMENT_COUNT = 4
+    MIN_SEGMENT_SECONDS = 3
     DEFAULT_THRESHOLD = 0.80
     ENGINE = "resemblyzer"
 
@@ -62,9 +65,15 @@ class SpeakerVerificationService:
         self._write_profile(profile)
 
     def enroll_from_pcm_segments(self, segments: list[bytes]) -> SpeakerVerificationResult:
-        clean_segments = [segment for segment in segments if len(segment) >= self.SAMPLE_RATE]
-        if len(clean_segments) < 3:
-            return SpeakerVerificationResult(False, 0.0, self.DEFAULT_THRESHOLD, "录音太短，请重新录入。")
+        min_segment_bytes = self.SAMPLE_RATE * self.SAMPLE_WIDTH_BYTES * self.MIN_SEGMENT_SECONDS
+        clean_segments = [segment for segment in segments if len(segment) >= min_segment_bytes]
+        if len(clean_segments) < self.MIN_SEGMENT_COUNT:
+            return SpeakerVerificationResult(
+                False,
+                0.0,
+                self.DEFAULT_THRESHOLD,
+                f"有效录音不足，请按提示录满 {self.MIN_SEGMENT_COUNT} 段。",
+            )
 
         try:
             embeddings = [self._extract_embedding(segment) for segment in clean_segments]
@@ -77,6 +86,8 @@ class SpeakerVerificationService:
             "enabled": True,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "sample_rate": self.SAMPLE_RATE,
+            "segment_count": len(clean_segments),
+            "min_segment_seconds": self.MIN_SEGMENT_SECONDS,
             "threshold": self.DEFAULT_THRESHOLD,
             "embedding": embedding,
             "engine": self.ENGINE,

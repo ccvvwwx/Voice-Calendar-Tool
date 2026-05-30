@@ -31,6 +31,15 @@ class EventQuery:
     wants_schedule: bool
 
 
+@dataclass(frozen=True)
+class EventDraft:
+    title: str
+    start_at: datetime
+    end_at: datetime
+    reminder_minutes: int
+    notes: str
+
+
 class CalendarToolService:
     QUERY_FILLER_PHRASES = (
         "帮我看看",
@@ -174,32 +183,85 @@ class CalendarToolService:
         return CalendarToolResult(False, "没有收到可执行的日历操作。")
 
     def _create(self, payload: dict[str, Any]) -> CalendarToolResult:
-        title = self._clean_title(payload.get("title"))
+        drafts = [
+            self._event_draft_from_payload(event_payload, index=index)
+            for index, event_payload in enumerate(self._create_payloads(payload), start=1)
+        ]
+        events = [self._create_event(draft) for draft in drafts]
+        return self._create_result(events)
+
+    def _create_payloads(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_events = payload.get("events")
+        if raw_events is None:
+            return [payload]
+        if not isinstance(raw_events, list) or not raw_events:
+            raise ValueError("批量添加日程时，events 必须是非空数组。")
+        if not all(isinstance(item, dict) for item in raw_events):
+            raise ValueError("批量添加日程时，events 里的每一项都必须是对象。")
+        return [self._merge_create_defaults(payload, item) for item in raw_events]
+
+    def _merge_create_defaults(self, payload: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+        defaults = {
+            key: payload[key]
+            for key in ("reminder_minutes",)
+            if key in payload and key not in item
+        }
+        return {**defaults, **item}
+
+    def _event_draft_from_payload(self, payload: dict[str, Any], index: int | None = None) -> EventDraft:
+        prefix = f"第 {index} 个日程" if index is not None else "日程"
+        title = self._clean_title(payload.get("title"), field_name=f"{prefix}标题")
         notes = str(payload.get("notes") or "").strip()
         start_at = self._parse_datetime(payload.get("start_at") or payload.get("start"))
         if start_at is None:
-            raise ValueError("缺少开始时间。")
+            raise ValueError(f"{prefix}缺少开始时间。")
 
         end_at = self._parse_datetime(payload.get("end_at") or payload.get("end"))
         if end_at is None:
             duration_minutes = self._int_or_none(payload.get("duration_minutes"))
             end_at = start_at + timedelta(minutes=duration_minutes or 60)
+        if end_at <= start_at:
+            raise ValueError(f"{prefix}结束时间需要晚于开始时间。")
 
         reminder_minutes = self._int_or_none(payload.get("reminder_minutes"))
-        event = self.event_service.create_event(
+        return EventDraft(
             title=title,
             start_at=start_at,
             end_at=end_at,
             reminder_minutes=10 if reminder_minutes is None else reminder_minutes,
             notes=notes,
         )
+
+    def _create_event(self, draft: EventDraft) -> CalendarEvent:
+        return self.event_service.create_event(
+            title=draft.title,
+            start_at=draft.start_at,
+            end_at=draft.end_at,
+            reminder_minutes=draft.reminder_minutes,
+            notes=draft.notes,
+        )
+
+    def _create_result(self, events: list[CalendarEvent]) -> CalendarToolResult:
+        ordered_events = sorted(events, key=lambda item: item.start_at)
+        first_event = ordered_events[0]
+        if len(events) == 1:
+            message = f"已添加：#{first_event.id} {first_event.title}\n时间：{self._format_time_span(first_event)}"
+        else:
+            lines = [f"已添加 {len(events)} 个日程："]
+            for event in ordered_events[:8]:
+                lines.append(f"#{event.id} {self._format_time_span(event)} {event.title}")
+            if len(events) > 8:
+                lines.append(f"还有 {len(events) - 8} 个也已添加。")
+            message = "\n".join(lines)
+
         return CalendarToolResult(
             True,
-            f"已添加：#{event.id} {event.title}\n时间：{self._format_time_span(event)}",
+            message,
             action="create",
-            event_id=event.id,
-            event_date=event.start_at.date(),
-            open_date=event.start_at.date(),
+            event_id=first_event.id,
+            event_date=first_event.start_at.date(),
+            open_date=first_event.start_at.date(),
+            candidate_event_ids=[event.id for event in events] if len(events) > 1 else [],
         )
 
     def _update(self, payload: dict[str, Any]) -> CalendarToolResult:
@@ -760,10 +822,10 @@ class CalendarToolService:
         close_events = [event for event in events if distance(event) <= 180]
         return sorted(close_events, key=lambda event: (distance(event), event.start_at))
 
-    def _clean_title(self, value: Any) -> str:
+    def _clean_title(self, value: Any, field_name: str = "日程标题") -> str:
         title = str(value or "").strip()
         if not title:
-            raise ValueError("缺少日程标题。")
+            raise ValueError(f"缺少{field_name}。")
         return title
 
     def _parse_datetime(self, value: Any, allow_date: bool = False) -> datetime | date | None:
