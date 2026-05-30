@@ -2,22 +2,54 @@
 
 一个基于 PySide6 的桌面宠物式日历助手。当前版本包含透明置顶桌面窗口、拖拽、缩放、系统托盘、本地 SQLite 日历事件、日历窗口编辑、到点提醒，以及 Qwen-Omni-Realtime 语音交互。
 
-## 启动
+## 运行环境
+
+- Windows 10/11
+- Python 3.10-3.12，推荐 Python 3.11；安装时勾选 `Add python.exe to PATH`
+- 麦克风和扬声器设备
+- DashScope API Key（语音功能需要）
+
+## 首次启动
+
+收到项目后，打开 PowerShell，进入项目根目录，运行：
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python main.py
+powershell -ExecutionPolicy Bypass -File .\run_windows.ps1
 ```
+
+脚本会自动完成这些事情：
+
+- 在当前项目目录创建本机 `.venv`
+- 从 `.env.example` 创建 `.env`
+- 更新 `pip`、`setuptools`、`wheel`
+- 安装 `requirements.txt`
+- 检查依赖、资源文件和 API Key
+- 启动程序
+
+首次运行脚本会在项目根目录创建 `.env`。打开 `.env`，把 `DASHSCOPE_API_KEY=sk-xxxx` 改成自己的 DashScope API Key，然后再次运行启动命令即可使用语音功能。
+
+## 以后启动
+
+首次启动成功后，后续打开助手直接运行快速启动脚本：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start_windows.ps1
+```
+
+这个脚本只会使用已有 `.venv` 启动程序，不会重新安装依赖，也不会重新检查环境。
+
+## 常见环境问题
+
+- 如果启动脚本提示找不到 Python，请重新安装 Python 3.10-3.12，并勾选 `Add python.exe to PATH`。
+- 如果依赖安装失败，优先使用 Python 3.11，并确认网络可以访问 Python 包源。
+- 如果遇到 PySide6/Qt 相关 DLL 加载错误，请删除 `.venv` 后重新运行 `run_windows.ps1`。项目依赖已固定到 Windows 兼容性更好的 `PySide6==6.6.3` 和 `numpy==1.26.4`。
+- 如果提示缺少 `DASHSCOPE_API_KEY`，说明 `.env` 没有填写 API Key。程序界面可以打开，但语音连接不能使用。
+- 如果 `start_windows.ps1` 提示找不到 `.venv`，说明还没有完成首次启动，请先运行一次 `run_windows.ps1`。
+- 如果提示缺少资源文件，请确认拿到的是完整项目目录，里面应包含 `assets`、`app`、`calendar_core`、`voice`、`vendor`、`scripts` 等目录。
 
 ## Qwen 语音配置
 
-复制 `.env.example` 为 `.env`，填入 DashScope API Key：
-
-```powershell
-Copy-Item .env.example .env
-```
+启动脚本会自动从 `.env.example` 创建 `.env`。语音功能需要在 `.env` 中填入 DashScope API Key：
 
 ```text
 DASHSCOPE_API_KEY=sk-xxxx
