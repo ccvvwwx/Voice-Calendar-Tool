@@ -15,6 +15,7 @@ REQUIRED_FILES = (
     "assets/characters/green.png",
     "assets/characters/yellow.png",
     "assets/characters/red.png",
+    "assets/sounds/basic-alarm-ringtone.mp3",
     "vendor/webrtcvad_compat/pyproject.toml",
 )
 REQUIRED_MODULES = (

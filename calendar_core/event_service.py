@@ -8,6 +8,8 @@ from calendar_core.models import CalendarEvent
 
 
 class EventService:
+    DEFAULT_REMINDER_MINUTES = 30
+
     def __init__(self, database: CalendarDatabase) -> None:
         self.database = database
 
@@ -16,7 +18,7 @@ class EventService:
         title: str,
         start_at: datetime,
         end_at: datetime | None = None,
-        reminder_minutes: int = 10,
+        reminder_minutes: int = DEFAULT_REMINDER_MINUTES,
         notes: str = "",
     ) -> CalendarEvent:
         clean_title = title.strip()
@@ -24,6 +26,9 @@ class EventService:
             raise ValueError("事件标题不能为空")
         if end_at is not None and end_at <= start_at:
             raise ValueError("结束时间需要晚于开始时间")
+        conflicts = self.overlapping_events(start_at, self._event_end(start_at, end_at))
+        if conflicts:
+            raise ValueError(self._conflict_message(conflicts[0]))
 
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -84,7 +89,7 @@ class EventService:
         title: str,
         start_at: datetime,
         end_at: datetime | None = None,
-        reminder_minutes: int = 10,
+        reminder_minutes: int = DEFAULT_REMINDER_MINUTES,
         notes: str = "",
     ) -> CalendarEvent | None:
         clean_title = title.strip()
@@ -92,6 +97,13 @@ class EventService:
             raise ValueError("事件标题不能为空")
         if end_at is not None and end_at <= start_at:
             raise ValueError("结束时间需要晚于开始时间")
+        conflicts = self.overlapping_events(
+            start_at,
+            self._event_end(start_at, end_at),
+            exclude_event_id=event_id,
+        )
+        if conflicts:
+            raise ValueError(self._conflict_message(conflicts[0]))
 
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -132,6 +144,38 @@ class EventService:
                 ),
             ).fetchall()
         return [self._row_to_event(row) for row in rows]
+
+    def overlapping_events(
+        self,
+        start_at: datetime,
+        end_at: datetime,
+        exclude_event_id: int | None = None,
+    ) -> list[CalendarEvent]:
+        if end_at <= start_at:
+            raise ValueError("结束时间需要晚于开始时间")
+
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM events
+                WHERE start_at < ?
+                  AND (end_at IS NULL OR end_at > ?)
+                ORDER BY start_at ASC
+                """,
+                (
+                    end_at.isoformat(timespec="minutes"),
+                    start_at.isoformat(timespec="minutes"),
+                ),
+            ).fetchall()
+
+        events = [self._row_to_event(row) for row in rows]
+        return [
+            event
+            for event in events
+            if event.id != exclude_event_id
+            and event.start_at < end_at
+            and self._event_end(event.start_at, event.end_at) > start_at
+        ]
 
     def events_today(self, now: datetime | None = None) -> list[CalendarEvent]:
         current = now or datetime.now()
@@ -192,4 +236,15 @@ class EventService:
             notified_at=datetime.fromisoformat(str(row["notified_at"]))
             if row["notified_at"]
             else None,
+        )
+
+    def _event_end(self, start_at: datetime, end_at: datetime | None) -> datetime:
+        return end_at or start_at + timedelta(hours=1)
+
+    def _conflict_message(self, event: CalendarEvent) -> str:
+        end_at = self._event_end(event.start_at, event.end_at)
+        return (
+            "这个时间段已经有安排："
+            f"#{event.id} {event.start_at.strftime('%Y-%m-%d %H:%M')} - "
+            f"{end_at.strftime('%H:%M')} {event.title}"
         )

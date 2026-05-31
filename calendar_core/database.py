@@ -31,7 +31,7 @@ class CalendarDatabase:
                     title TEXT NOT NULL,
                     start_at TEXT NOT NULL,
                     end_at TEXT,
-                    reminder_minutes INTEGER NOT NULL DEFAULT 10,
+                    reminder_minutes INTEGER NOT NULL DEFAULT 30,
                     notes TEXT NOT NULL DEFAULT '',
                     notified_at TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

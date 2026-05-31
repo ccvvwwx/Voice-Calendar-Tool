@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 
-def load_dotenv(path: Path) -> None:
+def load_dotenv(path: Path, override: bool = False) -> None:
     if not path.exists():
         return
 
@@ -16,7 +16,7 @@ def load_dotenv(path: Path) -> None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
-        if not key or key in os.environ:
+        if not key or (key in os.environ and not override):
             continue
 
         if (value.startswith('"') and value.endswith('"')) or (
