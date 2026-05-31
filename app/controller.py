@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
+from app.alarm_player import AlarmPlayer
 from app.calendar_dialog import CalendarDialog
 from app.pet_window import PetWindow
 from app.speaker_enroll_dialog import SpeakerEnrollDialog
@@ -18,6 +19,24 @@ from voice.calendar_tool import CalendarToolResult, CalendarToolService
 from voice.qwen_realtime import QwenRealtimeVoiceClient
 from voice.speaker_verification import SpeakerVerificationService
 from voice.weather_service import WeatherService
+
+
+class WeatherQueryWorker(QObject):
+    finished = Signal(str, str)
+
+    def __init__(self, call_id: str, payload: dict, weather_service: WeatherService) -> None:
+        super().__init__()
+        self.call_id = call_id
+        self.payload = payload
+        self.weather_service = weather_service
+
+    def run(self) -> None:
+        try:
+            result = self.weather_service.query(self.payload)
+            message = result.message
+        except Exception as exc:
+            message = f"天气信息获取失败：{exc}"
+        self.finished.emit(self.call_id, message)
 
 
 class AppController(QObject):
@@ -43,7 +62,12 @@ class AppController(QObject):
         self.speaker_verification = speaker_verification
         self.weather_service = weather_service
         self.last_candidate_event_ids: list[int] = []
+        self.last_user_transcript = ""
         self.assistant_message_visible = False
+        self.weather_threads: list[QThread] = []
+        self.weather_workers: list[WeatherQueryWorker] = []
+        self.alarm_sound_path = root_dir / "assets" / "sounds" / "basic-alarm-ringtone.mp3"
+        self.alarm_player = AlarmPlayer(self.alarm_sound_path)
         self.settings_path = root_dir / "data" / "settings.json"
         self.theme_id = self._load_settings().get("theme_id", DEFAULT_THEME_ID)
         self.theme = get_theme(self.theme_id)
@@ -165,6 +189,8 @@ class AppController(QObject):
 
     def _check_reminders(self) -> None:
         due_events = self.reminder_service.collect_due_reminders()
+        if due_events:
+            self._play_alarm_sound()
         for event in due_events:
             title = "日程提醒"
             text = f"{event.title}\n时间：{event.start_at.strftime('%Y-%m-%d %H:%M')}"
@@ -172,6 +198,9 @@ class AppController(QObject):
             self.pet_window.show_message(text, 10_000)
             QMessageBox.information(self.pet_window, title, text)
             self.pet_window.set_status("idle")
+
+    def _play_alarm_sound(self) -> None:
+        self.alarm_player.play()
 
     def _handle_voice_status(self, message: str) -> None:
         self.assistant_message_visible = False
@@ -196,6 +225,7 @@ class AppController(QObject):
     def _handle_transcript_completed(self, transcript: str) -> None:
         self.assistant_message_visible = False
         self.pet_window.set_status("listening")
+        self.last_user_transcript = self._strip_voice_triggers(transcript)
         self.pet_window.show_message(f"你说：{transcript}", 4500)
 
     def _handle_assistant_delta(self, text: str) -> None:
@@ -203,7 +233,7 @@ class AppController(QObject):
         self.pet_window.set_status("speaking")
         self.pet_window.show_message(text, 0)
 
-    def _handle_assistant_completed(self, _text: str) -> None:
+    def _handle_assistant_completed(self, text: str) -> None:
         self.pet_window.set_status("listening")
 
     def _handle_assistant_audio_finished(self) -> None:
@@ -226,27 +256,70 @@ class AppController(QObject):
         command = self._strip_voice_triggers(command)
         if command:
             payload["command"] = command
+        if self.last_user_transcript:
+            payload["_spoken_text"] = self.last_user_transcript
         payload["context"] = self._calendar_context()
 
         if str(payload.get("action") or "").strip().lower() == "weather":
-            result = self.weather_service.query(payload)
-            self.qwen_voice_client.submit_tool_result(call_id, result.message)
+            self._run_weather_query(call_id, payload)
             return
 
-        calendar_window_result = self._handle_calendar_window_command(payload)
-        if calendar_window_result is not None:
-            self.qwen_voice_client.submit_tool_result(call_id, calendar_window_result)
-            return
-
+        # 所有日历操作（包括打开/关闭窗口）统一交给 CalendarToolService
         result = self.calendar_tool.execute(payload)
         self._apply_calendar_tool_result(result)
         self.qwen_voice_client.submit_tool_result(call_id, result.message)
+
+    def _run_weather_query(self, call_id: str, payload: dict) -> None:
+        self.pet_window.set_status("thinking")
+        self.pet_window.show_message("正在查询天气...", 0)
+
+        thread = QThread(self)
+        worker = WeatherQueryWorker(call_id, dict(payload), self.weather_service)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._handle_weather_query_finished)
+        worker.finished.connect(
+            lambda _call_id, _message, finished_worker=worker: self._remove_weather_worker(finished_worker)
+        )
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(lambda finished_thread=thread: self._remove_weather_thread(finished_thread))
+        self.weather_threads.append(thread)
+        self.weather_workers.append(worker)
+        thread.start()
+
+    def _handle_weather_query_finished(self, call_id: str, message: str) -> None:
+        self.qwen_voice_client.submit_tool_result(call_id, message)
+
+    def _remove_weather_thread(self, thread: QThread) -> None:
+        try:
+            self.weather_threads.remove(thread)
+        except ValueError:
+            pass
+
+    def _remove_weather_worker(self, worker: WeatherQueryWorker) -> None:
+        try:
+            self.weather_workers.remove(worker)
+        except ValueError:
+            pass
 
     def _apply_calendar_tool_result(self, result: CalendarToolResult) -> None:
         if result.candidate_event_ids:
             self.last_candidate_event_ids = result.candidate_event_ids
         elif result.action in {"query", "delete"}:
             self.last_candidate_event_ids = []
+
+        if result.close_window:
+            self.calendar_dialog.hide()
+            return
+
+        if result.open_window:
+            if result.open_date is not None:
+                self.calendar_dialog.show_date(result.open_date)
+            else:
+                self.show_calendar()
+            return
 
         if result.close_detail:
             closed = self.calendar_dialog.close_event_detail()
@@ -292,45 +365,6 @@ class AppController(QObject):
                 context["selected_event_id"] = selected_event.id
             context["detail_open"] = self.calendar_dialog.is_detail_open()
         return context
-
-    def _handle_calendar_window_command(self, payload: dict) -> str | None:
-        action = str(payload.get("action") or "").strip().lower()
-        command = str(payload.get("command") or "").strip()
-        normalized = "".join(char for char in command if char.isalnum())
-        open_phrases = (
-            "打开日历",
-            "显示日历",
-            "查看日历",
-            "看日历",
-            "打开日程",
-            "显示日程",
-            "打开日程表",
-            "显示日程表",
-        )
-        close_phrases = (
-            "关闭日历",
-            "关掉日历",
-            "隐藏日历",
-            "收起日历",
-            "关闭日程",
-            "隐藏日程",
-            "关闭日程表",
-            "隐藏日程表",
-        )
-
-        date_value = self.calendar_tool.target_date(payload)
-        if action in {"open", "show"} or any(phrase in normalized for phrase in open_phrases):
-            if date_value is not None:
-                self.calendar_dialog.show_date(date_value)
-            else:
-                self.show_calendar()
-            return "已打开日历窗口。"
-
-        if action in {"close", "hide"} or any(phrase in normalized for phrase in close_phrases):
-            self.calendar_dialog.hide()
-            return "已关闭日历窗口。"
-
-        return None
 
     def _strip_voice_triggers(self, command: str) -> str:
         config = getattr(self.qwen_voice_client, "config", None)

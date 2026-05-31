@@ -94,7 +94,7 @@ class EventEditorDialog(QDialog):
         start_at = default_start_at or datetime.now().replace(second=0, microsecond=0)
         self.start_input.setDateTime(QDateTime(start_at))
         self.end_input.setDateTime(QDateTime(start_at + timedelta(hours=1)))
-        self.reminder_input.setValue(10)
+        self.reminder_input.setValue(30)
 
     def _accept_if_valid(self) -> None:
         if not self.title_input.text().strip():

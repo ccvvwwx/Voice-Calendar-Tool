@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 
 from calendar_core.event_service import EventService
 from calendar_core.models import CalendarEvent
+from voice.calendar_tool import combine_end_at, extract_date_from_text, extract_time_range_from_text
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class VoiceAgent:
             return AgentResult(False, "我没有听清楚。")
 
         try:
-            if normalized.startswith(("添加", "新增", "创建")):
+            if normalized.startswith(("添加", "新增", "创建", "安排", "记录", "记一下")):
                 return self._handle_add(normalized)
             if normalized.startswith(("修改", "编辑", "更改")) or re.match(r"^把\s*#?\d+\s*改", normalized):
                 return self._handle_update(normalized)
@@ -45,13 +46,17 @@ class VoiceAgent:
         return AgentResult(False, "暂时只支持添加、删除、查看日程。输入“帮助”可以看示例。")
 
     def _handle_add(self, text: str) -> AgentResult:
-        payload = re.sub(r"^(添加|新增|创建)\s*", "", text).strip()
+        payload = re.sub(r"^(添加|新增|创建|安排|记录|记一下)\s*", "", text).strip()
         date_part, rest = self._extract_date(payload)
         start_time, end_time, title = self._extract_time_range(rest)
         if not title:
             raise ValueError("请告诉我事件内容，例如：添加 明天 9:00 团队晨会")
+        if end_time is None:
+            raise ValueError("请告诉我结束时间或持续时间，例如：添加 明天 9:00 到 10:00 团队晨会")
 
         start_at = datetime.combine(date_part, start_time)
+        if start_at <= datetime.now():
+            raise ValueError("开始时间已经过去。只能安排未来时间的日程。")
         end_at = self._combine_end_at(date_part, start_time, end_time)
         event = self.event_service.create_event(title=title, start_at=start_at, end_at=end_at)
         return AgentResult(
@@ -139,62 +144,16 @@ class VoiceAgent:
             return AgentResult(True, f"{title}为空。")
         return AgentResult(True, self._format_events(title, events))
 
+    # ── 日期 / 时间解析委托给 calendar_tool 模块级共用函数 ──
+
     def _extract_date(self, payload: str, default_date: date | None = None) -> tuple[date, str]:
-        now = datetime.now()
-        if payload.startswith("明天"):
-            return now.date() + timedelta(days=1), payload[2:].strip()
-        if payload.startswith("后天"):
-            return now.date() + timedelta(days=2), payload[2:].strip()
-        if payload.startswith("今天"):
-            return now.date(), payload[2:].strip()
-
-        match = re.match(r"(\d{1,2})[月/-](\d{1,2})[日号]?\s*(.*)", payload)
-        if match:
-            month = int(match.group(1))
-            day = int(match.group(2))
-            date_value = now.date().replace(month=month, day=day)
-            return date_value, match.group(3).strip()
-
-        return default_date or now.date(), payload
+        return extract_date_from_text(payload, default_date)
 
     def _extract_time_range(self, payload: str) -> tuple[time, time | None, str]:
-        payload = re.sub(r"^(从|在|于)\s*", "", payload.strip())
-        start_time, rest, period = self._consume_time(payload)
-        connector = re.match(r"^(?:到|至|-|~|—)\s*(.*)", rest)
-        if not connector:
-            return start_time, None, rest.strip()
-
-        end_time, title, _period = self._consume_time(connector.group(1), default_period=period)
-        return start_time, end_time, title.strip()
-
-    def _consume_time(self, payload: str, default_period: str = "") -> tuple[time, str, str]:
-        match = re.match(r"(?:(上午|下午|晚上|中午|早上)\s*)?(\d{1,2})(?:(?::|点)(\d{1,2})?)?分?\s*(.*)", payload)
-        if not match:
-            raise ValueError("请告诉我时间，例如：添加 明天 9:00 团队晨会")
-
-        period = match.group(1) or default_period
-        hour = int(match.group(2))
-        minute = int(match.group(3) or 0)
-        rest = match.group(4).strip()
-
-        if period in {"下午", "晚上"} and hour < 12:
-            hour += 12
-        elif period == "中午" and hour < 11:
-            hour += 12
-
-        if hour > 23 or minute > 59:
-            raise ValueError("时间格式不正确。")
-        return time(hour=hour, minute=minute), rest, period
+        return extract_time_range_from_text(payload)
 
     def _combine_end_at(self, date_part: date, start_time: time, end_time: time | None) -> datetime:
-        start_at = datetime.combine(date_part, start_time)
-        if end_time is None:
-            return start_at + timedelta(hours=1)
-
-        end_at = datetime.combine(date_part, end_time)
-        if end_at <= start_at:
-            end_at += timedelta(days=1)
-        return end_at
+        return combine_end_at(date_part, start_time, end_time)
 
     def _format_events(self, title: str, events: list[CalendarEvent]) -> str:
         lines = [title]

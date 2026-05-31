@@ -38,6 +38,10 @@ class QwenRealtimeConfig:
 
 
 class QwenRealtimeVoiceClient(QObject):
+    RESPONSE_STALE_SECONDS = 2.5
+    RESPONSE_DRAIN_STALE_SECONDS = 4.0
+    RESPONSE_MAX_SECONDS = 30.0
+
     status_changed = Signal(str)
     transcript_delta = Signal(str)
     transcript_completed = Signal(str)
@@ -77,7 +81,16 @@ class QwenRealtimeVoiceClient(QObject):
         self.handled_tool_call_ids: set[str] = set()
         self.response_audio_started = False
         self.response_done = False
+        self.response_started_at = 0.0
+        self.response_audio_last_at = 0.0
+        self._response_create_pending = False
+        self._any_response_active = False
+        self._pending_response_instructions: str | None = None
         self.input_suppressed_until = 0.0
+        self.response_recovery_timer = QTimer(self)
+        self.response_recovery_timer.setInterval(500)
+        self.response_recovery_timer.timeout.connect(self._recover_stale_response_state)
+        self.response_recovery_timer.start()
         self.recent_input_pcm = bytearray()
         self.max_recent_input_bytes = 16000 * 2 * 4
         self.voice_stop_requested_by_speech = False
@@ -118,6 +131,7 @@ class QwenRealtimeVoiceClient(QObject):
         self.websocket.open(request)
 
     def stop(self) -> None:
+        self._pending_response_instructions = None
         self._stop_audio()
         self._stop_output_audio()
         self.speaker_audio_gate.reset()
@@ -151,8 +165,8 @@ class QwenRealtimeVoiceClient(QObject):
             self._send_session_update()
 
     def _load_config(self) -> QwenRealtimeConfig | None:
-        load_dotenv(self.root_dir / ".env")
         load_dotenv(self.root_dir / "qwen-omni-realtime-web-demo" / ".env")
+        load_dotenv(self.root_dir / ".env", override=True)
 
         api_key = os.environ.get("DASHSCOPE_API_KEY", "").strip()
         if not api_key:
@@ -195,34 +209,41 @@ class QwenRealtimeVoiceClient(QObject):
             "output_audio_format": "pcm",
             "voice": self.config.voice,
             "instructions": (
-                "你是一个中文语音日历助手。用户通过语音管理日历。"
+                "你是中文语音日历助手，通过语音管理日历。"
                 f"{self._current_datetime_instruction()}"
-                "用户说出“小红小红”后才开始正式交互；用户说出“回答完毕”表示本轮交互结束。"
-                "当用户想添加、修改、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
-                "当用户询问天气、是否下雨、是否带伞、温度时，也必须调用 execute_calendar_command 工具并设置 action=weather。"
-                "当用户想打开、显示、关闭或隐藏日历窗口时，也必须调用 execute_calendar_command 工具。"
-                "调用工具时优先使用结构化字段，不要只塞一整句 command。"
-                "创建或修改日程时，title 必须是简短标题，通常不超过 15 个中文字符；"
-                "notes 保留用户提到的详细背景、人物、地点、材料和补充要求。"
-                "用户一次要求添加多个日程或多个会议时，必须一次性调用 create，并把每个日程放进 events 数组；"
-                "events 里的每一项都要有独立的 title、start_at，能确定结束时间时填写 end_at。"
-                "start_at 和 end_at 必须使用 YYYY-MM-DD HH:MM，保留分钟精度；"
-                "如果用户说三点半、九点零五、一刻等，也要换算到分钟。"
-                "删除、修改或查询具体日程时，如果用户没有说编号，要在 target 中写入 date、time_hint 和 query，"
-                "query 用于匹配标题或备注，例如“团队晨会”“和小王的会”“刚刚添加的那个”。"
-                "用户要求删除多个、全部、所有、这些日程时，必须一次性调用 delete，设置 delete_all_matches=true；"
-                "如果已知多个编号，填写 event_ids，不要只删除第一个再追问。"
-                "如果你刚刚询问是否继续删除剩余日程，用户回答“是的/确认/继续”，必须调用工具删除剩余候选，不能只口头回应。"
-                "查询一段时间内所有安排时，不要把“有什么”“有哪些”“安排”“日程”等泛化口语填进 query；"
-                "用户问“xx号到xx号有哪些日程”“下周有哪些日程”时 action 用 query，必须填写 range_start 和 range_end；"
-                "range_start/range_end 使用 YYYY-MM-DD，range_end 填用户说的最后一天，本地会按整天包含。"
-                "用户问“有什么会议安排”“有没有会议”时，query 只填“会议”，不要填完整问句。"
-                "用户问“今天有什么日程”“有哪些安排”时 action 用 query，只列出并打开对应日期；"
-                "用户说“看第二个”“定位下午三点那个”时 action 用 select；"
-                "用户说“查看这个日程”“打开需求评审详情”“看看下午三点那个会”时 action 用 detail；"
-                "用户说“关闭这个日程”“收起详情”时 action 用 close_detail。"
-                "不要凭空假设日历数据。拿到工具结果后，用自然、简短、口语化的中文直接回复用户。"
-                "如果用户只是闲聊或问你能做什么，可以直接用中文语音回复。"
+                "用户说“小红小红”唤醒你，说“回答完毕”进入待命。"
+                # ── 通用规则 ──
+                "任何日历、提醒、天气、打开/关闭日历窗口的操作，都必须调用 execute_calendar_command 工具。"
+                "优先使用结构化字段（action/date/start_at/end_at/title/query 等），无法结构化时才用 command 字段。"
+                "拿到工具结果后用自然、简短、口语化的中文语音回复，不要复述技术细节。"
+                # ── 创建 (create) ──
+                "title 不超过 15 个中文字符；详细背景、人物、地点放 notes。"
+                "start_at/end_at 格式 YYYY-MM-DD HH:MM，保留分钟精度；三点半、九点零五等要换算到分钟。"
+                "只能安排未来时间，过去日期直接拒绝，不调用 create。"
+                "用户给出标题、开始时间，并给出结束时间或持续时长时，直接调用 create 写入日历，不要二次确认。"
+                "信息不全才追问；没有 end_at 但有持续时长时填写 duration_minutes，半小时填写 30。"
+                "用户没有要求提醒时间时省略 reminder_minutes，系统默认提前 30 分钟响铃。"
+                "多个日程一次性用 events 数组批量创建，每项含独立 title、start_at，以及 end_at 或 duration_minutes。"
+                # ── 修改 (update) ──
+                "“提醒时间调整为提前 X 分钟/小时/天”要理解为修改提醒时间，action=update；换算 reminder_minutes（2小时→120，1天→1440），不要新建日程。"
+                "用 target 定位目标；用户说全部/所有/这些/统一调整时设 update_all_matches=true。"
+                # ── 删除 (delete) ──
+                "无编号时用 target 写入 date/time_hint/query 定位。"
+                "删除某天、某周、某月或某个时间段的全部安排时，不要填 event_id；要填 range_start/range_end 或 date，并设 delete_all_matches=true。"
+                "批量删除设 delete_all_matches=true；多个明确编号填 event_ids。"
+                "“删除未来/接下来的安排”要填 range_start/range_end 并设 delete_all_matches=true。"
+                "询问是否继续删除后用户答“是的/确认/继续”必须调工具删除剩余候选。"
+                "用户说恢复、撤销、找回刚刚误删的日程时，用 action=restore。"
+                # ── 查询 (query/select/detail) ──
+                "“今天有什么日程”用 action=query；“看第二个”用 select；“查看详情”用 detail；“关闭详情”用 close_detail。"
+                "数量类问题（未来有多少/有几个会议）设 count_only=true，必须查从当前时间起的所有未来日程。"
+                "时间范围查询填 range_start/range_end（YYYY-MM-DD），range_end 为用户说的最后一天。"
+                "“有什么会议”时 query 只填“会议”，不填完整问句。"
+                "不要把“有什么/有哪些/安排/日程”等泛化口语填进 query。"
+                # ── 窗口 & 天气 ──
+                "“打开日历/显示日程”用 action=open；“关闭日历/隐藏日程”用 action=close。"
+                "用户说“把日历翻到/跳到/切到某年某月”时用 action=open，并填写 year/month 或 year_month，不要当成查询或删除。"
+                "天气查询用 action=weather，没指定地点时可省略 location。"
             ),
             "turn_detection": {
                 "type": self.config.turn_detection_type,
@@ -249,10 +270,11 @@ class QwenRealtimeVoiceClient(QObject):
                                     "detail",
                                     "close_detail",
                                     "weather",
+                                    "restore",
                                     "open",
                                     "close",
                                 ],
-                                "description": "操作类型：query 列出日程，select 定位日程，detail 打开详情，close_detail 关闭详情，weather 查询天气。",
+                                "description": "操作类型：query 列出日程，select 定位日程，detail 打开详情，close_detail 关闭详情，weather 查询天气，restore 恢复最近误删日程，open 打开日历或切换日历页面；调整提醒时间也使用 update。",
                             },
                             "event_id": {
                                 "type": "integer",
@@ -266,6 +288,10 @@ class QwenRealtimeVoiceClient(QObject):
                             "delete_all_matches": {
                                 "type": "boolean",
                                 "description": "仅删除使用。用户说删除多个、全部、所有、这些匹配日程时设为 true，一次删除所有匹配项。",
+                            },
+                            "update_all_matches": {
+                                "type": "boolean",
+                                "description": "仅修改使用。用户说把全部、所有、这些、某个时间段内的匹配日程统一调整提醒时间时设为 true。",
                             },
                             "events": {
                                 "type": "array",
@@ -315,23 +341,39 @@ class QwenRealtimeVoiceClient(QObject):
                             },
                             "end_at": {
                                 "type": "string",
-                                "description": "结束时间，格式 YYYY-MM-DD HH:MM，必须晚于 start_at。用户没说时可省略，本地默认 1 小时。",
+                                "description": "结束时间，格式 YYYY-MM-DD HH:MM，必须晚于 start_at。用户只说持续时长时可省略并改填 duration_minutes。",
                             },
                             "date": {
                                 "type": "string",
                                 "description": "查看、定位或打开的日期，格式 YYYY-MM-DD。",
                             },
+                            "year": {
+                                "type": "integer",
+                                "description": "日历页面切换使用的年份，例如“把日历翻到2026年6月”填 2026。",
+                            },
+                            "month": {
+                                "type": "integer",
+                                "description": "日历页面切换使用的月份，1 到 12。",
+                            },
+                            "year_month": {
+                                "type": "string",
+                                "description": "日历页面切换使用的年月，格式 YYYY-MM 或 YYYY年M月。",
+                            },
                             "range_start": {
                                 "type": "string",
-                                "description": "范围查询开始日期，格式 YYYY-MM-DD。例如“下周有哪些日程”填写下周一。",
+                                "description": "范围查询开始时间，格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。例如“未来一个月”填写当前时间；“下周有哪些日程”填写下周一。",
                             },
                             "range_end": {
                                 "type": "string",
-                                "description": "范围查询结束日期，格式 YYYY-MM-DD，填写用户说的最后一天，例如“6号到8号”填写 8 号。",
+                                "description": "范围查询结束时间，格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。用户说“未来 10 天/一个月/一年”时计算结束时间；用户说“截至 6 月 8 号”时填写 6 月 8 号。",
                             },
                             "date_range_label": {
                                 "type": "string",
                                 "description": "范围查询的中文标签，例如“下周”“6月1日到6月7日”。",
+                            },
+                            "count_only": {
+                                "type": "boolean",
+                                "description": "仅查询数量时设为 true，例如“未来有多少安排”“接下来有几个会议”。",
                             },
                             "query": {
                                 "type": "string",
@@ -356,7 +398,16 @@ class QwenRealtimeVoiceClient(QObject):
                             },
                             "reminder_minutes": {
                                 "type": "integer",
-                                "description": "提前提醒分钟数，用户没有要求时可省略。",
+                                "description": "提前提醒分钟数。用户说提前 2 小时填 120，提前 1 天填 1440；用户没有要求时可省略。",
+                            },
+                            "reminder_value": {
+                                "type": "number",
+                                "description": "提醒提前量原始数值。优先直接填写 reminder_minutes；只有不确定换算时才和 reminder_unit 一起填写。",
+                            },
+                            "reminder_unit": {
+                                "type": "string",
+                                "enum": ["minute", "hour", "day", "分钟", "小时", "天"],
+                                "description": "提醒提前量单位。优先直接填写 reminder_minutes；只有不确定换算时才使用。",
                             },
                             "target": {
                                 "type": "object",
@@ -368,9 +419,22 @@ class QwenRealtimeVoiceClient(QObject):
                                         "items": {"type": "integer"},
                                     },
                                     "delete_all_matches": {"type": "boolean"},
+                                    "update_all_matches": {"type": "boolean"},
                                     "date": {
                                         "type": "string",
                                         "description": "目标日期，格式 YYYY-MM-DD。",
+                                    },
+                                    "year": {
+                                        "type": "integer",
+                                        "description": "目标日历页面年份。",
+                                    },
+                                    "month": {
+                                        "type": "integer",
+                                        "description": "目标日历页面月份，1 到 12。",
+                                    },
+                                    "year_month": {
+                                        "type": "string",
+                                        "description": "目标日历页面年月，格式 YYYY-MM 或 YYYY年M月。",
                                     },
                                     "range_start": {
                                         "type": "string",
@@ -424,12 +488,19 @@ class QwenRealtimeVoiceClient(QObject):
             tz = timezone(timedelta(hours=8))
 
         now = datetime.now(tz)
+        today = now.date()
+        tomorrow = today + timedelta(days=1)
+        day_after = today + timedelta(days=2)
+        # Next Monday (used for "下周" calculations)
+        this_monday = today - timedelta(days=today.weekday())
+        next_monday = this_monday + timedelta(days=7)
         weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-        weekday = weekdays[now.weekday()]
         return (
-            f"当前真实日期是 {now.year}年{now.month}月{now.day}日，{weekday}，"
-            "当前时区是 Asia/Shanghai（UTC+08:00）。"
-            "回答日期、今天、明天、本周相关问题时必须以这个日期为准。"
+            f"当前真实日期：{today.year}年{today.month}月{today.day}日 {weekdays[today.weekday()]}。"
+            f"明天是 {tomorrow.month}月{tomorrow.day}日，后天是 {day_after.month}月{day_after.day}日。"
+            f"下周一是 {next_monday.month}月{next_monday.day}日。"
+            f"当前时间 {now.hour:02d}:{now.minute:02d}，时区 Asia/Shanghai（UTC+08:00）。"
+            "所有日期计算必须以上述日期为准，不得自行推算。"
         )
 
     def _start_audio(self) -> None:
@@ -520,8 +591,7 @@ class QwenRealtimeVoiceClient(QObject):
         elif event_type == "input_audio_buffer.speech_started":
             self.current_transcript = ""
             self.current_assistant_text = ""
-            self.response_audio_started = False
-            self.response_done = False
+            self._reset_response_state(clear_suppression=False)
             if self.awake:
                 self.status_changed.emit("检测到你在说话...")
         elif event_type == "input_audio_buffer.speech_stopped":
@@ -552,33 +622,45 @@ class QwenRealtimeVoiceClient(QObject):
         elif event_type == "response.text.delta":
             delta = event.get("delta") or ""
             if delta and self.awake:
+                self._any_response_active = True
                 self.current_assistant_text += delta
                 self.assistant_delta.emit(self.current_assistant_text)
         elif event_type == "response.audio_transcript.delta":
             delta = event.get("delta") or ""
             if delta and self.awake:
+                self._any_response_active = True
                 self.current_assistant_text += delta
                 self.assistant_delta.emit(self.current_assistant_text)
         elif event_type == "response.audio.delta":
             audio = event.get("delta") or event.get("audio") or ""
             if audio and self.awake:
-                self.response_audio_started = True
+                self._any_response_active = True
+                self._mark_response_audio_active()
                 self._play_output_audio(base64.b64decode(audio))
         elif event_type == "response.function_call_arguments.done":
             if self.awake:
+                self._any_response_active = True
                 self._handle_function_call(event)
         elif event_type == "response.output_item.done":
             if self.awake:
+                self._any_response_active = True
                 self._handle_output_item(event)
         elif event_type == "response.done":
             self.response_done = True
+            self._response_create_pending = False
+            self._any_response_active = False
             if self.awake and self.current_assistant_text:
                 self.assistant_completed.emit(self.current_assistant_text)
             self._maybe_emit_assistant_audio_finished()
+            self._flush_pending_response_create()
         elif event_type in {"error", "response.failed"}:
+            self._response_create_pending = False
+            self._any_response_active = False
             self.error_occurred.emit(event.get("message") or json.dumps(event, ensure_ascii=False))
 
     def submit_tool_result(self, call_id: str, output: str) -> None:
+        # Submit the function call output. Do NOT cancel the active response here:
+        # the model is waiting for this tool result as part of its current response.
         self._send_event(
             {
                 "type": "conversation.item.create",
@@ -589,18 +671,70 @@ class QwenRealtimeVoiceClient(QObject):
                 },
             }
         )
+        self._queue_response_create(
+            (
+                "请根据日历工具返回结果，用自然、简短的中文语音回复用户。"
+                "不要重复技术细节，不要说你调用了工具。"
+            )
+        )
+
+    def speak_text(self, text: str) -> None:
+        clean_text = str(text or "").strip()
+        if not clean_text:
+            return
+        # Cancel any active response before speaking to avoid
+        # "Conversation already has an active response" error.
+        self._cancel_active_response()
+        self._queue_response_create(
+            (
+                "请用自然、简短的中文直接回复用户下面这句话，不要添加额外解释："
+                f"{clean_text}"
+            )
+        )
+
+    def _queue_response_create(self, instructions: str) -> None:
+        self._pending_response_instructions = instructions
+        QTimer.singleShot(80, self._flush_pending_response_create)
+
+    def _flush_pending_response_create(self) -> None:
+        if not self._pending_response_instructions:
+            return
+        if self._response_create_pending or self._any_response_active:
+            return
+        instructions = self._pending_response_instructions
+        self._pending_response_instructions = None
+        self._send_response_create(instructions)
+
+    def _send_response_create(self, instructions: str) -> None:
+        """Send a response.create event, tracking the active response to avoid conflicts."""
+        if self._response_create_pending or self._any_response_active:
+            self._pending_response_instructions = instructions
+            return
+
+        event_id = f"event_response_create_{int(time.time() * 1000)}"
+        self._response_create_pending = True
         self._send_event(
             {
+                "event_id": event_id,
                 "type": "response.create",
                 "response": {
                     "modalities": ["text", "audio"],
-                    "instructions": (
-                        "请根据日历工具返回结果，用自然、简短的中文语音回复用户。"
-                        "不要重复技术细节，不要说你调用了工具。"
-                    ),
+                    "instructions": instructions,
                 },
             }
         )
+
+    def _cancel_active_response(self) -> None:
+        """Cancel the currently active response if one is in flight."""
+        self._pending_response_instructions = None
+        if self._response_create_pending or self._any_response_active:
+            self._send_event(
+                {
+                    "type": "response.cancel",
+                }
+            )
+        self._response_create_pending = False
+        self._any_response_active = False
 
     def _send_event(self, event: dict) -> None:
         if self.websocket.state() == QAbstractSocket.SocketState.ConnectedState:
@@ -808,11 +942,11 @@ class QwenRealtimeVoiceClient(QObject):
         self.output_audio_format = None
         self.output_audio_buffer.clear()
         self.output_audio_timer.stop()
-        self.response_audio_started = False
-        self.response_done = False
+        self._reset_response_state(clear_suppression=True)
         self.input_suppressed_until = 0.0
 
     def _play_output_audio(self, audio: bytes) -> None:
+        self._mark_response_audio_active()
         if self.output_audio_io is None:
             self._start_output_audio()
         if self.output_audio_io is not None:
@@ -856,10 +990,53 @@ class QwenRealtimeVoiceClient(QObject):
                 self.output_audio_timer.start()
             return
 
-        self.response_done = False
-        self.response_audio_started = False
+        self._finish_response_audio()
+
+    def _recover_stale_response_state(self) -> None:
+        if not self.response_audio_started:
+            return
+
+        now = time.monotonic()
+        last_audio_at = self.response_audio_last_at or self.response_started_at
+        stale_for = now - last_audio_at if last_audio_at else 0.0
+        total_for = now - self.response_started_at if self.response_started_at else 0.0
+        output_idle = not self.output_audio_buffer and not self._waiting_for_output_device_to_drain()
+
+        if (
+            not self.output_audio_buffer
+            and stale_for > self.RESPONSE_DRAIN_STALE_SECONDS
+        ):
+            self._finish_response_audio()
+            return
+
+        if output_idle and stale_for > self.RESPONSE_STALE_SECONDS:
+            self._finish_response_audio()
+            return
+
+        if total_for > self.RESPONSE_MAX_SECONDS:
+            self._finish_response_audio()
+
+    def _mark_response_audio_active(self) -> None:
+        now = time.monotonic()
+        if not self.response_audio_started:
+            self.response_started_at = now
+        self.response_audio_started = True
+        self.response_audio_last_at = now
+
+    def _finish_response_audio(self) -> None:
+        self._reset_response_state(clear_suppression=False)
         self.input_suppressed_until = time.monotonic() + 0.8
         self.assistant_audio_finished.emit()
+
+    def _reset_response_state(self, clear_suppression: bool) -> None:
+        self.response_done = False
+        self.response_audio_started = False
+        self.response_started_at = 0.0
+        self.response_audio_last_at = 0.0
+        self._response_create_pending = False
+        self._any_response_active = False
+        if clear_suppression:
+            self.input_suppressed_until = 0.0
 
     def _should_suppress_input_audio(self) -> bool:
         if time.monotonic() < self.input_suppressed_until:
