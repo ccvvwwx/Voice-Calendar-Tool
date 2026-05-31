@@ -61,6 +61,7 @@ QWEN_TURN_DETECTION=semantic_vad
 QWEN_SPEAKER_FILTER=1
 QWEN_SPEAKER_FILTER_THRESHOLD=
 QWEN_SPEAKER_FILTER_WINDOW_MS=1200
+WEATHER_LOCATION=上海
 ```
 
 当前桌面工具的语音输入、模型理解、工具调用决策和语音输出都使用 `qwen3.5-omni-plus-realtime`。模型听到日历请求后会调用本地 `execute_calendar_command` 工具执行添加、修改、删除、查询和定位，再用 `Tina` 音色自然回复。
@@ -89,6 +90,8 @@ QWEN_SPEAKER_FILTER_WINDOW_MS=1200
 查看 今天
 查看 明天
 查看 本周
+下周有哪些日程
+6月1日到6月7日有哪些安排
 查看明天下午三点的需求评审
 第二个
 关闭这个日程
@@ -97,11 +100,15 @@ QWEN_SPEAKER_FILTER_WINDOW_MS=1200
 打开日历
 关闭日历
 结束会话
+今天天气怎么样
+明天会下雨吗
 帮助
 ```
 
 语音模式下，模型会调用本地日历工具执行命令。
 一次添加多个日程时，语音工具会通过结构化 `events` 数组在一次调用里批量写入，避免拆成多轮对话或漏写其中一项。
+
+天气查询默认使用 `.env` 中的 `WEATHER_LOCATION`，例如 `WEATHER_LOCATION=上海`。天气数据来自 Open-Meteo，无需额外 API Key。
 
 ## 日程界面语音交互
 

@@ -12,6 +12,7 @@ from calendar_core.reminder_service import ReminderService
 from voice.agent import VoiceAgent
 from voice.qwen_realtime import QwenRealtimeVoiceClient
 from voice.speaker_verification import SpeakerVerificationService
+from voice.weather_service import WeatherService
 
 
 def main() -> int:
@@ -28,6 +29,7 @@ def main() -> int:
     reminder_service = ReminderService(event_service)
     voice_agent = VoiceAgent(event_service)
     speaker_verification = SpeakerVerificationService(data_dir / "speaker_profile.json")
+    weather_service = WeatherService(root)
     qwen_voice_client = QwenRealtimeVoiceClient(root, speaker_verification=speaker_verification)
 
     controller = AppController(
@@ -38,6 +40,7 @@ def main() -> int:
         voice_agent=voice_agent,
         qwen_voice_client=qwen_voice_client,
         speaker_verification=speaker_verification,
+        weather_service=weather_service,
     )
     controller.start()
 

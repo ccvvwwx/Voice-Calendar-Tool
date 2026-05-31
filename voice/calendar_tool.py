@@ -136,7 +136,11 @@ class CalendarToolService:
         action = str(payload.get("action") or "").strip().lower()
 
         if command and not action:
-            return self._from_agent_result(self.fallback_agent.handle_text(command))
+            command_range = self._range_payload_from_command(payload)
+            if command_range is None:
+                return self._from_agent_result(self.fallback_agent.handle_text(command))
+            payload = {**payload, **command_range, "action": "query"}
+            action = "query"
 
         aliases = {
             "add": "create",
@@ -347,18 +351,33 @@ class CalendarToolService:
         )
 
     def _query(self, payload: dict[str, Any]) -> CalendarToolResult:
+        command_range = self._range_payload_from_command(payload)
+        if command_range is not None:
+            payload = {**payload, **command_range}
+
         events = self._find_events(payload)
         target = events[0] if events else None
+        range_start, range_end, range_label = self._query_range(payload)
         target_date = self._target_date(payload) or (target.start_at.date() if target else date.today())
         target = events[0] if self._has_locator(payload) and events else None
 
         if not events:
+            if range_start is not None and range_end is not None:
+                return CalendarToolResult(
+                    True,
+                    f"{range_label}没有日程。",
+                    action="query",
+                    open_date=range_start.date(),
+                )
             return CalendarToolResult(
                 True,
                 f"{target_date.strftime('%Y-%m-%d')} 没有找到匹配日程。",
                 action="query",
                 open_date=target_date,
             )
+
+        if range_start is not None and range_end is not None:
+            return self._range_query_result(events, range_start, range_end, range_label)
 
         title = target_date.strftime("%Y-%m-%d 的日程")
         lines = [title]
@@ -375,6 +394,35 @@ class CalendarToolService:
             event_date=target.start_at.date() if target else target_date,
             open_date=target.start_at.date() if target else target_date,
             candidate_event_ids=[event.id for event in events] if self._has_locator(payload) else [],
+        )
+
+    def _range_query_result(
+        self,
+        events: list[CalendarEvent],
+        range_start: datetime,
+        range_end: datetime,
+        range_label: str,
+    ) -> CalendarToolResult:
+        ordered_events = sorted(events, key=lambda event: event.start_at)
+        lines = [f"{range_label}共有 {len(ordered_events)} 个日程："]
+        current_date: date | None = None
+        for event in ordered_events[:12]:
+            if event.start_at.date() != current_date:
+                current_date = event.start_at.date()
+                lines.append(current_date.strftime("%m月%d日"))
+            lines.append(f"#{event.id} {self._format_time_span(event, include_date=False)} {event.title}")
+        if len(ordered_events) > 12:
+            lines.append(f"还有 {len(ordered_events) - 12} 个日程。")
+
+        first_event = ordered_events[0]
+        return CalendarToolResult(
+            True,
+            "\n".join(lines),
+            action="query",
+            event_id=None,
+            event_date=first_event.start_at.date(),
+            open_date=first_event.start_at.date(),
+            candidate_event_ids=[event.id for event in ordered_events],
         )
 
     def _select(self, payload: dict[str, Any]) -> CalendarToolResult:
@@ -458,6 +506,10 @@ class CalendarToolService:
         ]
 
     def _find_events(self, payload: dict[str, Any]) -> list[CalendarEvent]:
+        command_range = self._range_payload_from_command(payload)
+        if command_range is not None:
+            payload = {**payload, **command_range}
+
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
         target = target if isinstance(target, dict) else {}
         context = self._context(payload)
@@ -534,6 +586,61 @@ class CalendarToolService:
             events = sorted(events, key=lambda event: event.id, reverse=True)
 
         return events
+
+    def _query_range(self, payload: dict[str, Any]) -> tuple[datetime | None, datetime | None, str]:
+        target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+        target = target if isinstance(target, dict) else {}
+        range_start = self._parse_datetime(payload.get("range_start") or target.get("range_start"), allow_date=True)
+        range_end = self._parse_datetime(payload.get("range_end") or target.get("range_end"), allow_date=True)
+        if isinstance(range_start, date) and not isinstance(range_start, datetime):
+            range_start = datetime.combine(range_start, time.min)
+        if isinstance(range_end, date) and not isinstance(range_end, datetime):
+            range_end = datetime.combine(range_end, time.min) + timedelta(days=1)
+        label = str(payload.get("date_range_label") or target.get("date_range_label") or "").strip()
+        if not label and range_start is not None and range_end is not None:
+            display_end = (range_end - timedelta(days=1)).date()
+            label = f"{range_start.strftime('%m月%d日')}到{display_end.strftime('%m月%d日')}"
+        return range_start, range_end, label or "这段时间"
+
+    def _range_payload_from_command(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        command = str(payload.get("command") or "").strip()
+        if not command:
+            return None
+
+        now = date.today()
+        compact = self._compact_text(command)
+        if "下周" in compact:
+            start = now + timedelta(days=(7 - now.weekday()))
+            end = start + timedelta(days=7)
+            return {
+                "range_start": start.isoformat(),
+                "range_end": (end - timedelta(days=1)).isoformat(),
+                "date_range_label": "下周",
+            }
+
+        match = re.search(
+            r"(?:(\d{1,2})月)?(\d{1,2})[日号]?(?:到|至|~|-)(?:(\d{1,2})月)?(\d{1,2})[日号]?",
+            command,
+        )
+        if not match:
+            return None
+
+        start_month = int(match.group(1) or now.month)
+        start_day = int(match.group(2))
+        end_month = int(match.group(3) or start_month)
+        end_day = int(match.group(4))
+        try:
+            start = date(now.year, start_month, start_day)
+            end = date(now.year, end_month, end_day)
+        except ValueError:
+            return None
+        if end < start:
+            end = date(now.year + 1, end_month, end_day)
+        return {
+            "range_start": start.isoformat(),
+            "range_end": end.isoformat(),
+            "date_range_label": f"{start_month}月{start_day}日到{end_month}月{end_day}日",
+        }
 
     def _has_locator(self, payload: dict[str, Any]) -> bool:
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
