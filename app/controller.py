@@ -17,6 +17,7 @@ from voice.agent import VoiceAgent
 from voice.calendar_tool import CalendarToolResult, CalendarToolService
 from voice.qwen_realtime import QwenRealtimeVoiceClient
 from voice.speaker_verification import SpeakerVerificationService
+from voice.weather_service import WeatherService
 
 
 class AppController(QObject):
@@ -29,6 +30,7 @@ class AppController(QObject):
         voice_agent: VoiceAgent,
         qwen_voice_client: QwenRealtimeVoiceClient,
         speaker_verification: SpeakerVerificationService,
+        weather_service: WeatherService,
     ) -> None:
         super().__init__()
         self.app = app
@@ -39,6 +41,7 @@ class AppController(QObject):
         self.calendar_tool = CalendarToolService(event_service, voice_agent)
         self.qwen_voice_client = qwen_voice_client
         self.speaker_verification = speaker_verification
+        self.weather_service = weather_service
         self.last_candidate_event_ids: list[int] = []
         self.assistant_message_visible = False
         self.settings_path = root_dir / "data" / "settings.json"
@@ -224,6 +227,11 @@ class AppController(QObject):
         if command:
             payload["command"] = command
         payload["context"] = self._calendar_context()
+
+        if str(payload.get("action") or "").strip().lower() == "weather":
+            result = self.weather_service.query(payload)
+            self.qwen_voice_client.submit_tool_result(call_id, result.message)
+            return
 
         calendar_window_result = self._handle_calendar_window_command(payload)
         if calendar_window_result is not None:

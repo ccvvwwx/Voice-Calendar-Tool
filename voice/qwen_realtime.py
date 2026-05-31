@@ -199,6 +199,7 @@ class QwenRealtimeVoiceClient(QObject):
                 f"{self._current_datetime_instruction()}"
                 "用户说出“小红小红”后才开始正式交互；用户说出“回答完毕”表示本轮交互结束。"
                 "当用户想添加、修改、删除、查看日程或提醒时，必须调用 execute_calendar_command 工具，"
+                "当用户询问天气、是否下雨、是否带伞、温度时，也必须调用 execute_calendar_command 工具并设置 action=weather。"
                 "当用户想打开、显示、关闭或隐藏日历窗口时，也必须调用 execute_calendar_command 工具。"
                 "调用工具时优先使用结构化字段，不要只塞一整句 command。"
                 "创建或修改日程时，title 必须是简短标题，通常不超过 15 个中文字符；"
@@ -213,6 +214,8 @@ class QwenRealtimeVoiceClient(QObject):
                 "如果已知多个编号，填写 event_ids，不要只删除第一个再追问。"
                 "如果你刚刚询问是否继续删除剩余日程，用户回答“是的/确认/继续”，必须调用工具删除剩余候选，不能只口头回应。"
                 "查询一段时间内所有安排时，不要把“有什么”“有哪些”“安排”“日程”等泛化口语填进 query；"
+                "用户问“xx号到xx号有哪些日程”“下周有哪些日程”时 action 用 query，必须填写 range_start 和 range_end；"
+                "range_start/range_end 使用 YYYY-MM-DD，range_end 填用户说的最后一天，本地会按整天包含。"
                 "用户问“有什么会议安排”“有没有会议”时，query 只填“会议”，不要填完整问句。"
                 "用户问“今天有什么日程”“有哪些安排”时 action 用 query，只列出并打开对应日期；"
                 "用户说“看第二个”“定位下午三点那个”时 action 用 select；"
@@ -231,7 +234,7 @@ class QwenRealtimeVoiceClient(QObject):
                 {
                     "type": "function",
                     "name": "execute_calendar_command",
-                    "description": "执行用户的日历管理请求。优先传结构化字段，只有无法结构化时才传 command。",
+                    "description": "执行用户的日历管理和天气查询请求。优先传结构化字段，只有无法结构化时才传 command。",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -245,10 +248,11 @@ class QwenRealtimeVoiceClient(QObject):
                                     "select",
                                     "detail",
                                     "close_detail",
+                                    "weather",
                                     "open",
                                     "close",
                                 ],
-                                "description": "日历操作类型：query 列出日程，select 滚动定位某个日程，detail 打开某个日程详情，close_detail 关闭详情。",
+                                "description": "操作类型：query 列出日程，select 定位日程，detail 打开详情，close_detail 关闭详情，weather 查询天气。",
                             },
                             "event_id": {
                                 "type": "integer",
@@ -317,9 +321,30 @@ class QwenRealtimeVoiceClient(QObject):
                                 "type": "string",
                                 "description": "查看、定位或打开的日期，格式 YYYY-MM-DD。",
                             },
+                            "range_start": {
+                                "type": "string",
+                                "description": "范围查询开始日期，格式 YYYY-MM-DD。例如“下周有哪些日程”填写下周一。",
+                            },
+                            "range_end": {
+                                "type": "string",
+                                "description": "范围查询结束日期，格式 YYYY-MM-DD，填写用户说的最后一天，例如“6号到8号”填写 8 号。",
+                            },
+                            "date_range_label": {
+                                "type": "string",
+                                "description": "范围查询的中文标签，例如“下周”“6月1日到6月7日”。",
+                            },
                             "query": {
                                 "type": "string",
                                 "description": "用于查找日程的描述关键词，可来自标题、备注、人物或地点，例如“团队晨会”“和小王”。",
+                            },
+                            "location": {
+                                "type": "string",
+                                "description": "天气查询地点，例如“上海”。用户没说地点时可省略，工具会优先使用 Windows 本机定位，失败后回退 WEATHER_LOCATION。",
+                            },
+                            "day": {
+                                "type": "string",
+                                "enum": ["today", "tomorrow"],
+                                "description": "天气查询日期：today 今天，tomorrow 明天。也可以直接用 date。",
                             },
                             "time_hint": {
                                 "type": "string",
@@ -346,6 +371,14 @@ class QwenRealtimeVoiceClient(QObject):
                                     "date": {
                                         "type": "string",
                                         "description": "目标日期，格式 YYYY-MM-DD。",
+                                    },
+                                    "range_start": {
+                                        "type": "string",
+                                        "description": "目标范围开始日期，格式 YYYY-MM-DD。",
+                                    },
+                                    "range_end": {
+                                        "type": "string",
+                                        "description": "目标范围结束日期，格式 YYYY-MM-DD。",
                                     },
                                     "time_hint": {
                                         "type": "string",
