@@ -847,19 +847,21 @@ class CalendarToolService:
 
     def _delete(self, payload: dict[str, Any]) -> CalendarToolResult:
         explicit_event_ids = self._payload_event_ids(payload)
-        bulk_range_delete = self._allows_bulk_delete(payload) and (
-            self._has_range_filter(payload) or self._has_date_filter(payload)
+        scoped_bulk_delete = (
+            self._allows_bulk_delete(payload) and self._has_bulk_delete_scope(payload)
         )
         explicit_events = self._events_by_ids(explicit_event_ids)
-        if explicit_events and not bulk_range_delete:
+        if explicit_events and not scoped_bulk_delete:
             return self._delete_events(explicit_events)
 
         candidates = (
             self._find_events(self._payload_without_event_ids(payload))
-            if explicit_event_ids and bulk_range_delete
+            if scoped_bulk_delete
             else self._resolve_target(payload)
         )
-        if len(candidates) > 1 and self._allows_bulk_delete(payload):
+        if scoped_bulk_delete or (
+            len(candidates) > 1 and self._allows_bulk_delete(payload)
+        ):
             return self._delete_events(candidates)
 
         if len(candidates) != 1:
@@ -1555,6 +1557,13 @@ class CalendarToolService:
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
         target = target if isinstance(target, dict) else {}
         return bool(str(payload.get("date") or target.get("date") or "").strip())
+
+    def _has_bulk_delete_scope(self, payload: dict[str, Any]) -> bool:
+        return (
+            self._has_range_filter(payload)
+            or self._has_date_filter(payload)
+            or bool(self._context_candidate_ids(payload))
+        )
 
     def _allows_bulk_delete(self, payload: dict[str, Any]) -> bool:
         target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
