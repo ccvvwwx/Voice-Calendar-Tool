@@ -9,6 +9,12 @@ $EnvExample = Join-Path $Root ".env.example"
 $CheckScript = Join-Path $Root "scripts\check_environment.py"
 $MainScript = Join-Path $Root "main.py"
 $PythonCheck = Join-Path $env:TEMP ("voice_calendar_python_check_" + [guid]::NewGuid().ToString("N") + ".py")
+$DefaultPipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple"
+$PipIndexUrl = $env:PIP_INDEX_URL
+if ([string]::IsNullOrWhiteSpace($PipIndexUrl)) {
+    $PipIndexUrl = $DefaultPipIndexUrl
+}
+$PipInstallArgs = @("--index-url", $PipIndexUrl)
 
 Set-Location $Root
 
@@ -86,11 +92,13 @@ if (-not (Test-Path $EnvFile) -and (Test-Path $EnvExample)) {
     Write-Host ".env was created. Fill DASHSCOPE_API_KEY before using voice features."
 }
 
+Write-Host "Using Python package index: $PipIndexUrl"
+
 Write-Host "Updating packaging tools..."
-& $VenvPython -m pip install --upgrade pip setuptools wheel
+& $VenvPython -m pip install @PipInstallArgs --upgrade pip setuptools wheel
 
 Write-Host "Installing/checking dependencies..."
-& $VenvPython -m pip install --no-build-isolation -r $Requirements
+& $VenvPython -m pip install @PipInstallArgs --no-build-isolation -r $Requirements
 
 Write-Host "Checking runtime environment..."
 & $VenvPython $CheckScript

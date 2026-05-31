@@ -21,10 +21,12 @@ powershell -ExecutionPolicy Bypass -File .\run_windows.ps1
 
 - 在当前项目目录创建本机 `.venv`
 - 从 `.env.example` 创建 `.env`
-- 更新 `pip`、`setuptools`、`wheel`
-- 安装 `requirements.txt`
+- 默认通过清华 PyPI 镜像更新 `pip`、`setuptools`、`wheel`
+- 默认通过清华 PyPI 镜像安装 `requirements.txt`
 - 检查依赖、资源文件和 API Key
 - 启动程序
+
+如需使用其它 Python 包源，可在运行脚本前设置 `PIP_INDEX_URL` 环境变量覆盖默认镜像。
 
 首次运行脚本会在项目根目录创建 `.env`。打开 `.env`，把 `DASHSCOPE_API_KEY=sk-xxxx` 改成自己的 DashScope API Key，然后再次运行启动命令即可使用语音功能。
 
