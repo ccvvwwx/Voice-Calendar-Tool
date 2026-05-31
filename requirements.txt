@@ -4,6 +4,7 @@
 PySide6==6.6.3
 numpy==1.26.4
 resemblyzer==0.1.4
+winrt-Windows.Devices.Geolocation==3.2.1
 
 # Windows-friendly webrtcvad compatibility package.
 # This local package publishes the expected "webrtcvad" distribution name

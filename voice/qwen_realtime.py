@@ -339,7 +339,7 @@ class QwenRealtimeVoiceClient(QObject):
                             },
                             "location": {
                                 "type": "string",
-                                "description": "天气查询地点，例如“上海”。用户没说地点时可省略，默认使用本地 WEATHER_LOCATION。",
+                                "description": "天气查询地点，例如“上海”。用户没说地点时可省略，工具会优先使用 Windows 本机定位，失败后回退 WEATHER_LOCATION。",
                             },
                             "day": {
                                 "type": "string",

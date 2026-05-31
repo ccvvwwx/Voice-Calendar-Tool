@@ -61,6 +61,7 @@ QWEN_TURN_DETECTION=semantic_vad
 QWEN_SPEAKER_FILTER=1
 QWEN_SPEAKER_FILTER_THRESHOLD=
 QWEN_SPEAKER_FILTER_WINDOW_MS=1200
+WEATHER_USE_WINDOWS_LOCATION=1
 WEATHER_LOCATION=上海
 ```
 
@@ -108,7 +109,7 @@ WEATHER_LOCATION=上海
 语音模式下，模型会调用本地日历工具执行命令。
 一次添加多个日程时，语音工具会通过结构化 `events` 数组在一次调用里批量写入，避免拆成多轮对话或漏写其中一项。
 
-天气查询默认使用 `.env` 中的 `WEATHER_LOCATION`，例如 `WEATHER_LOCATION=上海`。天气数据来自 Open-Meteo，无需额外 API Key。
+天气查询在用户没说地点时会优先使用 Windows 本机定位；如果未授权或定位失败，则回退到 `.env` 中的 `WEATHER_LOCATION`，例如 `WEATHER_LOCATION=上海`。如需关闭本机定位，可设置 `WEATHER_USE_WINDOWS_LOCATION=0`。天气数据来自 Open-Meteo，无需额外 API Key。
 
 ## 日程界面语音交互
 
@@ -184,7 +185,11 @@ calendar_core/
   reminder_service.py
 voice/
   agent.py
+  calendar_tool.py
+  location_service.py
   qwen_realtime.py
+  speaker_verification.py
+  weather_service.py
 assets/
   .gitkeep
 data/

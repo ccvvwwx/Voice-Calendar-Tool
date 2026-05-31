@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from voice.env import load_dotenv
+from voice.location_service import WindowsLocationService
 
 
 @dataclass(frozen=True)
@@ -46,19 +47,36 @@ class WeatherService:
         99: "雷雨伴大冰雹",
     }
 
-    def __init__(self, root_dir: Path) -> None:
+    def __init__(self, root_dir: Path, location_service: WindowsLocationService | None = None) -> None:
         self.root_dir = root_dir
+        self.location_service = location_service
         load_dotenv(root_dir / ".env")
 
     def query(self, payload: dict[str, Any]) -> WeatherResult:
-        location = str(payload.get("location") or os.environ.get("WEATHER_LOCATION") or "").strip()
-        if not location:
-            return WeatherResult(False, "还没有配置本地天气城市。请在 .env 里设置 WEATHER_LOCATION，例如 WEATHER_LOCATION=上海。")
-
+        requested_location = str(payload.get("location") or "").strip()
+        fallback_location = str(os.environ.get("WEATHER_LOCATION") or "").strip()
         target_date = self._target_date(payload)
+
         try:
-            place = self._geocode(location)
-            forecast = self._forecast(place["latitude"], place["longitude"])
+            if requested_location:
+                place = self._geocode(requested_location)
+                label = str(place.get("name") or requested_location)
+                forecast = self._forecast(place["latitude"], place["longitude"])
+            else:
+                location_result = self._current_location()
+                if location_result.ok and location_result.latitude is not None and location_result.longitude is not None:
+                    label = location_result.label
+                    forecast = self._forecast(location_result.latitude, location_result.longitude)
+                elif fallback_location:
+                    place = self._geocode(fallback_location)
+                    label = str(place.get("name") or fallback_location)
+                    forecast = self._forecast(place["latitude"], place["longitude"])
+                else:
+                    reason = f"（{location_result.message}）" if location_result.message else ""
+                    return WeatherResult(
+                        False,
+                        f"还没有可用的本地天气位置{reason}。请开启 Windows 定位权限，或在 .env 里设置 WEATHER_LOCATION，例如 WEATHER_LOCATION=上海。",
+                    )
         except (OSError, TimeoutError, ValueError) as exc:
             return WeatherResult(False, f"天气信息获取失败：{exc}")
 
@@ -69,7 +87,6 @@ class WeatherService:
             return WeatherResult(False, f"暂时没有 {target_date.strftime('%m月%d日')} 的天气预报。")
 
         index = times.index(date_text)
-        city = str(place.get("name") or location)
         weather = self.WEATHER_CODES.get(self._daily_value(daily, "weather_code", index), "天气情况未知")
         min_temp = self._daily_value(daily, "temperature_2m_min", index)
         max_temp = self._daily_value(daily, "temperature_2m_max", index)
@@ -79,11 +96,16 @@ class WeatherService:
         day_label = self._day_label(target_date)
         advice = "建议带伞。" if (rain_probability or 0) >= 40 or (precipitation or 0) > 0 else "一般不用带伞。"
         message = (
-            f"{city}{day_label}天气：{weather}，"
+            f"{label}{day_label}天气：{weather}，"
             f"{self._format_number(min_temp)}到{self._format_number(max_temp)}度，"
             f"降水概率{self._format_number(rain_probability)}%，降水量{self._format_number(precipitation)}毫米，{advice}"
         )
         return WeatherResult(True, message)
+
+    def _current_location(self):
+        if self.location_service is None:
+            return WindowsLocationService(cache_ttl_seconds=0).current_location()
+        return self.location_service.current_location()
 
     def _geocode(self, location: str) -> dict[str, Any]:
         data = self._get_json(

@@ -22,6 +22,7 @@ REQUIRED_MODULES = (
     ("numpy", "numpy"),
     ("resemblyzer", "resemblyzer"),
     ("webrtcvad", "webrtcvad"),
+    ("winrt.windows.devices.geolocation", "winrt-Windows.Devices.Geolocation"),
 )
 EXPECTED_DISTRIBUTIONS = (
     ("PySide6", "6.6.3"),
