@@ -199,3 +199,6 @@ assets/
   .gitkeep
 data/
 ```
+## demo视频链接
+通过网盘分享的文件：语音助手.mp4
+链接: https://pan.baidu.com/s/1qPsh7v1HejJ3ZfhhPU-lyA?pwd=xmdy 提取码: xmdy
